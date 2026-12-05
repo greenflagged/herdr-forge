@@ -389,6 +389,13 @@ export function tzArg(now = Date.now(), days = 30) {
   return offs.join(",");
 }
 
+// A PowerShell single-quoted string literal. PowerShell takes the curly single quotes
+// (U+2018 to U+201B) as delimiters too, so each of the five is doubled, as itself; a
+// branch name or URL can carry any of them.
+export function psQuote(s) {
+  return "'" + String(s).replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&") + "'";
+}
+
 // Opens a URL through the platform's own commands. The mods use Herdr's `cx.open_url(url)`
 // instead (it hands the URL to the system opener itself); this stays for callers without a
 // context, where PowerShell 7 or powershell.exe is the Windows fallback.
@@ -396,9 +403,9 @@ export function openUrl(exec, url) {
   if (!/^https?:\/\//.test(url ?? "")) return;
   // Windows has neither xdg-open nor open: PowerShell opens the default browser there.
   const viaPs = () => exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command",
-    "Start-Process -FilePath '" + String(url).replace(/'/g, "''") + "'"])
+    "Start-Process -FilePath " + psQuote(url)])
     .catch(() => exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      "Start-Process -FilePath '" + String(url).replace(/'/g, "''") + "'"]).catch(() => {}));
+      "Start-Process -FilePath " + psQuote(url)]).catch(() => {}));
   // A missing command on Windows resolves (instead of throwing) with 9009, and a shell
   // answers 127: those are misses too, so the next opener gets its turn.
   const miss = (r) => r && (r.code === 9009 || r.code === 127) && !String(r.stdout ?? "").trim();
@@ -443,18 +450,18 @@ const PS_BOOT = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch
   "try { $m = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $u = [Environment]::GetEnvironmentVariable('Path', 'User'); " +
   "$env:PATH = (@($m, $u, $env:PATH) | Where-Object { $_ }) -join ';' } catch {}; ";
 async function psRun(h, script, { on, cwd, args }) {
-  const quoted = args.map((a) => "'" + a.replace(/'/g, "''") + "'");
+  const quoted = args.map(psQuote);
   const cmd = (quoted.length ? "$args = @(" + quoted.join(", ") + "); " : "") + script;
   const run = (bin) => h.exec(bin, ["-NoProfile", "-NonInteractive", "-Command", PS_BOOT + cmd], { cwd, on });
   // pwsh is PowerShell 7; stock Windows ships only powershell.exe (5.1), so try it next.
-  let r;
+  // pwsh is missing when the spawn throws not-found, or when it resolves with Windows'
+  // 9009 (a shell's 127) and no output; any other answer, failing or not, is pwsh's.
+  let r = null;
   try { r = await run("pwsh"); }
   catch (e) {
-    const away = (c) => String(e?.message ?? e) + (c ? ` (${c})` : "");
-    const miss = (m, c) => /not found|no such file|ENOENT|cannot find/i.test(m) || c === 9009 || c === 127;
-    if (!miss(away(r?.code), r?.code)) throw e; // pwsh ran but the snippet failed: not a fallback case
-    r = await run("powershell.exe");
+    if (!/not found|no such file|ENOENT|cannot find/i.test(String(e?.message ?? e))) throw e;
   }
+  if (!r || ((r.code === 9009 || r.code === 127) && !String(r.stdout ?? "").trim())) r = await run("powershell.exe");
   const lf = (s) => String(s ?? "").replace(/\r\n/g, "\n");
   return { ...r, stdout: lf(r.stdout), stderr: lf(r.stderr) };
 }
