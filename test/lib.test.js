@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  actionList, checkoutOf, collapseMode, expandedSize, findBlocks, isCollapsed, ago, clock, fill, forgeClient, isShown, issueItem, matches, packScript, parseRemote, projectOf, providerForHost, psQuote, requestItem, runAction, runScript, span, versionOf, WORKTREE,
+  actionList, checkoutOf, collapseMode, expandedSize, findBlocks, isCollapsed, ago, clock, fill, forgeClient, isShown, issueItem, matches, packScript, openUrl, parseRemote, projectOf, providerForHost, PS_MARK, psQuote, requestItem, runAction, runScript, span, versionOf, WORKTREE,
 } from "../shared/lib.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -429,6 +429,8 @@ test("runScript: sh here, PowerShell on Windows, with CRLF and the arguments", a
   const win = await runScript(h, s, { cwd: "/w", args: ["feat/x"], win: true });
   assert.equal(calls.at(-1).bin, "pwsh");
   assert.match(calls.at(-1).args.at(-1), /\$args = @\('feat\/x'\); ps-script$/);
+  assert.ok(calls.at(-1).args.at(-1).startsWith(`[Console]::Out.WriteLine('${PS_MARK}'); `),
+    "the mark is printed before anything else runs");
   assert.equal(posix.stdout, "a\nb\n");
   assert.equal(win.stdout, "a\nb\n", "CRLF from PowerShell comes back as LF");
 });
@@ -467,13 +469,59 @@ test("runScript: pwsh's own failure is returned or thrown, not retried in powers
   assert.equal(r.code, 1);
   assert.equal(r.stderr, "git: bad ref\n");
   calls.length = 0;
-  answer = { code: 9009, stdout: "partial\r\n", stderr: "" };
-  assert.equal((await runScript(h, s, { win: true })).code, 9009, "output means pwsh ran");
-  assert.deepEqual(calls, ["pwsh"]);
+  for (const code of [9009, 127]) {
+    calls.length = 0;
+    answer = { code, stdout: `${PS_MARK}\r\n`, stderr: "" };
+    const own = await runScript(h, s, { win: true });
+    assert.deepEqual(calls, ["pwsh"], `the mark means pwsh ran a script that exited ${code}`);
+    assert.equal(own.code, code);
+    assert.equal(own.stdout, "", "the mark is removed from stdout");
+  }
   calls.length = 0;
   answer = new Error("timed out");
   await assert.rejects(() => runScript(h, s, { win: true }), /timed out/);
   assert.deepEqual(calls, ["pwsh"]);
+});
+
+test("runScript: the mark is removed from a successful run's stdout", async () => {
+  const h = { exec: async () => ({ code: 0, stdout: `${PS_MARK}\r\nmain\r\n`, stderr: "" }) };
+  assert.equal((await runScript(h, { sh: "", ps: "ps-script" }, { win: true })).stdout, "main\n");
+});
+
+test("runScript: with pwsh and powershell.exe both missing, powershell.exe's answer is the result", async () => {
+  const s = { sh: "sh-script", ps: "ps-script" };
+  const missing = { code: 9009, stdout: "", stderr: "is not recognized" };
+  const calls = [];
+  const resolves = { exec: async (bin) => { calls.push(bin); return missing; } };
+  const r = await runScript(resolves, s, { win: true });
+  assert.deepEqual(calls, ["pwsh", "powershell.exe"]);
+  assert.equal(r.code, 9009);
+  calls.length = 0;
+  const throws = { exec: async (bin) => { calls.push(bin); throw new Error(`spawn ${bin} ENOENT`); } };
+  await assert.rejects(() => runScript(throws, s, { win: true }), /spawn powershell\.exe ENOENT/);
+  assert.deepEqual(calls, ["pwsh", "powershell.exe"]);
+});
+
+test("openUrl: a missing pwsh falls back to powershell.exe, a pwsh that started doesn't", async () => {
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  for (const [pwsh, want] of [
+    [{ code: 9009, stdout: "", stderr: "'pwsh' is not recognized" }, ["pwsh", "powershell.exe"]],
+    [new Error("spawn pwsh ENOENT"), ["pwsh", "powershell.exe"]],
+    [{ code: 9009, stdout: `${PS_MARK}\r\n`, stderr: "" }, ["pwsh"]],
+    [{ code: 0, stdout: `${PS_MARK}\r\n`, stderr: "" }, ["pwsh"]],
+  ]) {
+    const calls = [];
+    const exec = async (bin, args) => {
+      if (bin === "xdg-open" || bin === "open") return { code: 9009, stdout: "", stderr: "not recognized" };
+      calls.push(bin);
+      assert.match(args.at(-1), /Start-Process -FilePath 'https:\/\/example\.com\/'$/);
+      if (bin === "pwsh") { if (pwsh instanceof Error) throw pwsh; return pwsh; }
+      return { code: 0, stdout: `${PS_MARK}\r\n`, stderr: "" };
+    };
+    openUrl(exec, "https://example.com/");
+    await settle();
+    assert.deepEqual(calls, want, `pwsh ${pwsh.code ?? pwsh.message}`);
+  }
 });
 
 test("psQuote: doubles the ASCII and the four curly single quotes, each as itself", () => {

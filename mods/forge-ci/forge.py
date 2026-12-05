@@ -17,7 +17,7 @@
 # agents may rely on. Every mod folder carries a copy of this file stamped with its
 # version; edit shared/forge.py and run `npm run sync`.
 
-VERSION = "0.1.6+ebcb0c8e3cdf"
+VERSION = "0.1.6+d1924351b9ad"
 
 import bisect, json, os, random, re, sqlite3, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -52,8 +52,8 @@ def _windows_path():
         read(winreg.HKEY_CURRENT_USER, "Environment"))
 
 def _join_path(*values):
-    # Joins Windows Path values entry by entry. A value ending in ";" (or holding ";;")
-    # would leave an empty entry, which means the current folder: those are dropped.
+    # Joins Windows Path values entry by entry. A value ending in ";" (or holding ";;") leaves
+    # an empty entry, which Windows reads as the current folder. Empty entries are dropped.
     return ";".join(e for v in values for e in v.split(";") if e)
 
 PATH = os.pathsep.join(d for d in [

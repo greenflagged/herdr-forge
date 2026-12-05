@@ -389,9 +389,9 @@ export function tzArg(now = Date.now(), days = 30) {
   return offs.join(",");
 }
 
-// A PowerShell single-quoted string literal. PowerShell takes the curly single quotes
-// (U+2018 to U+201B) as delimiters too, so each of the five is doubled, as itself; a
-// branch name or URL can carry any of them.
+// A PowerShell single-quoted string literal. PowerShell also treats the four curly single
+// quotes (U+2018 to U+201B) as delimiters, so each of them and the ASCII ' is doubled,
+// as itself. A branch name or URL can carry any of the five.
 export function psQuote(s) {
   return "'" + String(s).replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&") + "'";
 }
@@ -402,10 +402,8 @@ export function psQuote(s) {
 export function openUrl(exec, url) {
   if (!/^https?:\/\//.test(url ?? "")) return;
   // Windows has neither xdg-open nor open: PowerShell opens the default browser there.
-  const viaPs = () => exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command",
-    "Start-Process -FilePath " + psQuote(url)])
-    .catch(() => exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      "Start-Process -FilePath " + psQuote(url)]).catch(() => {}));
+  const viaPs = () => withPowerShell((bin) => exec(bin, ["-NoProfile", "-NonInteractive", "-Command",
+    PS_START + "Start-Process -FilePath " + psQuote(url)])).catch(() => {});
   // A missing command on Windows resolves (instead of throwing) with 9009, and a shell
   // answers 127: those are misses too, so the next opener gets its turn.
   const miss = (r) => r && (r.code === 9009 || r.code === 127) && !String(r.stdout ?? "").trim();
@@ -452,18 +450,34 @@ const PS_BOOT = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch
 async function psRun(h, script, { on, cwd, args }) {
   const quoted = args.map(psQuote);
   const cmd = (quoted.length ? "$args = @(" + quoted.join(", ") + "); " : "") + script;
-  const run = (bin) => h.exec(bin, ["-NoProfile", "-NonInteractive", "-Command", PS_BOOT + cmd], { cwd, on });
-  // pwsh is PowerShell 7; stock Windows ships only powershell.exe (5.1), so try it next.
-  // pwsh is missing when the spawn throws not-found, or when it resolves with Windows'
-  // 9009 (a shell's 127) and no output; any other answer, failing or not, is pwsh's.
+  const r = await withPowerShell((bin) =>
+    h.exec(bin, ["-NoProfile", "-NonInteractive", "-Command", PS_START + PS_BOOT + cmd], { cwd, on }));
+  const lf = (s) => String(s ?? "").replace(/\r\n/g, "\n");
+  return { ...r, stdout: lf(r.stdout), stderr: lf(r.stderr) };
+}
+
+// The first statement of every PowerShell command: it prints PS_MARK before anything else
+// runs, so a PowerShell that started always says so on stdout, whatever the script does next.
+export const PS_MARK = "herdr-forge:powershell-started";
+const PS_START = "[Console]::Out.WriteLine('" + PS_MARK + "'); ";
+
+// Runs `run(bin)` (a command that begins with PS_START) in pwsh, else in powershell.exe,
+// and removes the mark from stdout.
+// pwsh is PowerShell 7; stock Windows ships only powershell.exe (5.1), so fall back to it
+// only when pwsh is missing. pwsh is missing when the spawn throws not-found, or when the
+// call returns 9009 (Windows' "command not found", 127 from a shell) without the mark.
+// Any other result, even a failing one, came from pwsh itself and is returned as is. The
+// mark is what keeps a script from running twice: a script that pwsh started has printed
+// it, even if the script then exits 9009 or 127 with no output of its own.
+async function withPowerShell(run) {
   let r = null;
   try { r = await run("pwsh"); }
   catch (e) {
     if (!/not found|no such file|ENOENT|cannot find/i.test(String(e?.message ?? e))) throw e;
   }
-  if (!r || ((r.code === 9009 || r.code === 127) && !String(r.stdout ?? "").trim())) r = await run("powershell.exe");
-  const lf = (s) => String(s ?? "").replace(/\r\n/g, "\n");
-  return { ...r, stdout: lf(r.stdout), stderr: lf(r.stderr) };
+  const started = (x) => String(x?.stdout ?? "").includes(PS_MARK);
+  if (!r || ((r.code === 9009 || r.code === 127) && !started(r))) r = await run("powershell.exe");
+  return { ...r, stdout: String(r.stdout ?? "").replace(new RegExp(PS_MARK + "\\r?\\n?"), "") };
 }
 
 // ---- layout ----

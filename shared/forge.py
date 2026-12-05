@@ -52,8 +52,8 @@ def _windows_path():
         read(winreg.HKEY_CURRENT_USER, "Environment"))
 
 def _join_path(*values):
-    # Joins Windows Path values entry by entry. A value ending in ";" (or holding ";;")
-    # would leave an empty entry, which means the current folder: those are dropped.
+    # Joins Windows Path values entry by entry. A value ending in ";" (or holding ";;") leaves
+    # an empty entry, which Windows reads as the current folder. Empty entries are dropped.
     return ";".join(e for v in values for e in v.split(";") if e)
 
 PATH = os.pathsep.join(d for d in [
