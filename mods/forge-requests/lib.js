@@ -85,13 +85,73 @@ if ($gd -eq $cd) { "linked\t0" } else { "linked\t1" }`;
 // RESOLVE's output as fields ({} for no output).
 export const parseFields = (stdout) => Object.fromEntries(String(stdout ?? "").split("\n").filter(Boolean).map((l) => l.split("\t")));
 
+// ---- following the focused terminal (forge-requests, forge-window) ----
+
+// A folder on a machine, as a key (agents.js keys its places the same way).
+export const placeKey = (machine, cwd) => JSON.stringify([machine, cwd]);
+// The key of a focused place ({ on, cwd } | null): "" for none.
+export const focusKey = (where) => (where ? placeKey(where.on ?? null, where.cwd) : "");
+// The same project on the same machine (the checkout's folder doesn't count).
+export const sameRepo = (a, b) => Boolean(a && b && a.provider === b.provider && a.host === b.host
+  && a.repo === b.repo && (a.on ?? null) === (b.on ?? null));
+
+export const FOCUS_MEMO = 5 * 60 * 1000; // how long a place's project is remembered (ms)
+// first: the key to start from. The Forge bar passes the current place's, so its first
+// tick isn't a move; a view that passes nothing acts on its first tick, even with no focus.
+export function focusTracker(first = null) { return { key: first, token: 0, seen: new Map() }; }
+
+// One tick. where: the focused place or null. Answers what the view does now:
+//   { do: "none" }                  the focus hasn't moved
+//   { do: "nowhere" }               it moved to no terminal (claimOnNone: looks still running are dropped)
+//   { do: "land", found }           a place whose project is remembered: no lookup
+//   { do: "resolve", token, key }   look it up, then give the answer to focusResolved
+export function focusStep(tr, where, { claimOnNone = false, now = Date.now() } = {}) {
+  const key = focusKey(where);
+  if (key === tr.key) return { do: "none" };
+  tr.key = key;
+  if (!where) { if (claimOnNone) tr.token++; return { do: "nowhere" }; }
+  const token = ++tr.token;
+  const e = tr.seen.get(key);
+  if (e && now - e.at < FOCUS_MEMO) return { do: "land", found: e.found };
+  return { do: "resolve", token, key };
+}
+
+// The end of a lookup. found: the project, or null for none; failed: it threw.
+// Answers null to drop it (the focus moved on, or it failed: then the next tick looks
+// again), else { found }. Only a project is remembered, under the place and under its
+// checkout's top folder; "no project" never is, so a folder that becomes a repo is seen
+// on the next move to it.
+export function focusResolved(tr, token, key, found, { failed = false, now = Date.now() } = {}) {
+  if (token !== tr.token) return null;
+  if (failed) { tr.key = null; return null; }
+  if (found) {
+    if (tr.seen.size >= 64) tr.seen.clear();
+    tr.seen.set(key, { found, at: now });
+    if (found.folder) tr.seen.set(placeKey(found.on ?? null, found.folder), { found, at: now });
+  }
+  return { found: found ?? null };
+}
+
+// Runs a lookup claimed by focusStep ({ do: "resolve" }) and ends it: lookup() resolves to
+// the project or null, and a throw counts as failed. Answers what focusResolved answers.
+export async function focusLook(tr, step, lookup, { now } = {}) {
+  let found = null, failed = false;
+  try { found = await lookup(); } catch { failed = true; }
+  return focusResolved(tr, step.token, step.key, found, { failed, now });
+}
+
+// Forget what was remembered and look at the focused place again on the next tick. A look
+// still running is dropped too (the token moves on), or its answer, asked before the
+// forget, would be remembered again.
+export function focusForget(tr) { tr.seen.clear(); tr.key = null; tr.token++; }
+
 // ---- running forge.py ----
 
 // macOS, Linux and Windows: the script goes over as one argument, packed (packScript).
 // `python` last: on a machine with python2 there (and no python3 on exec's PATH) it
 // answers "Unknown option: -I" with exit 2 — not one of the skip codes — and would be
-// cached as that machine's python. The absolute paths follow; `python` is only for a
-// Windows where a python.org install names it that and nothing else.
+// cached as that machine's python. The absolute paths come before it; `python` is only
+// for a Windows where a python.org install names it that and nothing else.
 const PYTHONS = ["python3", "/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "python"];
 // The same folder forge.py uses: $HERDR_FORGE_HOME, else $XDG_DATA_HOME/herdr-forge.
 const DIR = `d=os.environ.get("HERDR_FORGE_HOME") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),"herdr-forge")`;

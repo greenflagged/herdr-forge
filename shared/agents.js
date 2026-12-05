@@ -4,7 +4,7 @@
 // docs/contract.md "Sharing code with other packages"). No Herdr imports, so the tests run
 // it under plain Node: Herdr's functions come in as `h`.
 
-import { parseRemote, runScript } from "./lib.js";
+import { parseRemote, placeKey, runScript } from "./lib.js";
 
 // What other packages call (docs/contract.md "Sharing code with other packages", provisional):
 // a change to one of these is named in the PR that makes it. Everything else exported here
@@ -39,7 +39,7 @@ export const machineOf = (address) => {
   const i = (address ?? "").indexOf("/");
   return i > 0 ? address.slice(0, i) : null;
 };
-export const placeKey = (machine, cwd) => JSON.stringify([machine, cwd]);
+export { placeKey }; // one key format for a folder on a machine: defined in lib.js
 
 // address -> { address, key, machine, cwd, branch, parent, pane, status, program, name }
 // from agents(), panes() and terminals(). Sub-agents have no pane: branch null, parent set.

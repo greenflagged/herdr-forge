@@ -261,6 +261,9 @@ You need `python3` (or `python` on Windows) and the forge's CLI logged in on the
 from (this computer, or another Herdr machine): `glab auth login` for GitLab, `gh auth login` for
 GitHub.
 
+The panels open links through Herdr (`cx.open_url`). Tested on herdr-app 0.1.20; on any other
+version, check that `~/.config/herdr-app/gpui-kit.d.ts` lists `open_url`.
+
 Ask your agent to add `github.com/greenflagged/herdr-forge`, or copy the folders and the key yourself:
 
 ```sh

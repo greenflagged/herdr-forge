@@ -4,7 +4,8 @@ import {
   exec, readTextFile, appHome, props, theme, shared, agents, terminals, panes, run, spaces, knownAgents, openOverlay, closeOverlay, notify, window, focused,
 } from "herdr";
 import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt,
-  parseRemote, providerForHost, runScript, RESOLVE, RESOLVE_PS, parseFields } from "./lib.js";
+  parseRemote, providerForHost, runScript, RESOLVE, RESOLVE_PS, parseFields,
+  sameRepo, focusTracker, focusStep, focusLook, focusForget } from "./lib.js";
 import { Chrome, button, chip, note, pill, staleError } from "./ui.js";
 import { liveAgents, ownersOf, withShared, askTarget, placesOf, lookState, claimLooks, lookAt } from "./agents.js";
 import {
@@ -13,9 +14,10 @@ import {
   planCleanup, runCleanup,
 } from "./cleanup.js";
 import {
-  defaultActions, mergeTip, mergeBlocked, checkoutOf, itemOf, askText,
+  defaultActions, mergeTip, mergeBlocked, itemOf, askText,
   orderFacts, migrationPattern, clashText, nothingToCleanText,
 } from "./requests.js";
+import { landing, folderOf } from "./follow.js";
 
 // Open merge requests (GitLab) / pull requests (GitHub) for one project, through forge.py,
 // then the ones merged lately: did they deploy, and Clean up their agents and worktrees.
@@ -59,8 +61,6 @@ async function projectOfPlace(where, forges) {
   return remote && provider ? { ...projectOf({ provider, host: remote.host, repo: remote.path, on: where.on ?? null }), folder: f.top } : null;
 }
 
-const sameRepo = (a, b) => Boolean(a && b && a.provider === b.provider && a.host === b.host && a.repo === b.repo && (a.on ?? null) === (b.on ?? null));
-
 // The forges forge.json maps (self-hosted hosts), as the launcher reads them.
 async function readForges() {
   try { return (JSON.parse(await readTextFile(`${appHome()}/forge.json`)) ?? {}).forges ?? {}; } catch { return {}; }
@@ -78,9 +78,7 @@ export default class ForgeRequests extends View {
     this.chrome = new Chrome(MOD, this.pinned ? { repo: props().repo } : {}, { width: 440, height: 600 });
     this.chrome.attach(cx);
     this.follow = null;   // the focused project, when not pinned
-    this.place = null;    // { on, cwd } the focus was last resolved from
-    this.placeKey = null;
-    this.focusToken = 0;  // a resolve still running is dropped when the focus moves on
+    this.focus = focusTracker(); // the focused place, its lookups and what they found (lib.js)
     this.requests = [];
     this.at = 0;            // when forge.py fetched them (epoch s)
     this.error = null;
@@ -232,36 +230,47 @@ export default class ForgeRequests extends View {
             }, { tone: "primary", tooltip: "Posts a comment on the upstream request" })))));
   }
 
-  // Without props.repo the panel follows the focused terminal. A new folder is resolved;
-  // the same repo again costs nothing: no resolve, no fetch (if the repo hasn't changed
-  // there is nothing to do).
+  // Without props.repo the panel follows the focused terminal. A place seen in the last
+  // 5 minutes (FOCUS_MEMO), or one sitting at a known checkout's top folder, costs nothing;
+  // a new folder is resolved (one RESOLVE run). The same repo in the same checkout changes
+  // nothing. Another checkout of the same repo (a linked worktree, another clone) only
+  // changes the folder actions run in: the lists stay and nothing is fetched again.
   followFocus(cx) {
     if (this.pinned) return;
     const where = focusedPlace();
-    const key = where ? `${where.on ?? ""}|${where.cwd}` : "";
-    if (key === this.placeKey) return;
-    this.placeKey = key;
-    this.place = where;
-    if (!where) {
-      this.focusToken++;
+    const step = focusStep(this.focus, where, { claimOnNone: true });
+    if (step.do === "none") return;
+    if (step.do === "nowhere") {
       if (this.follow) { this.follow = null; this.requests = []; this.merged = []; this.upstream = null; this.order = null; this.at = 0; }
       this.error = "Focus a terminal in a GitLab or GitHub repo.";
       return cx.notify();
     }
-    const token = ++this.focusToken;
+    if (step.do === "land") return this.land(step.found, cx);
     cx.spawn(async (cx) => {
-      let found;
-      try { found = await projectOfPlace(where, await readForges()); }
-      catch { this.placeKey = null; return; } // this look failed: try again on the next tick
-      if (token !== this.focusToken) return; // the focus moved on while resolving
-      if (sameRepo(found, this.follow)) return; // the same repo: nothing to do
-      this.follow = found;
-      this.requests = []; this.merged = []; this.upstream = null; this.order = null; this.at = 0; this.error = null;
-      this.asked = 0;
-      if (found) this.refresh(cx, -1, false); // its cache at once, then ask when due
-      else this.error = "No GitLab or GitHub repo in the focused terminal's folder.";
-      cx.notify();
+      // focusLook drops a late answer, and a failed one (the next tick looks again).
+      const got = await focusLook(this.focus, step, async () => projectOfPlace(where, await readForges()));
+      if (got) this.land(got.found, cx);
     });
+  }
+
+  // Shows the project the focus landed on (follow mode; null: no project there).
+  land(found, cx) {
+    const how = landing(this.follow, found);
+    if (how === "same") return;
+    if (how === "checkout") {
+      // A fresh worktree state, so a listing still running in the old folder writes to an
+      // object nobody reads; its list stays on screen until the new folder's lands.
+      const old = this.worktrees;
+      this.follow = found;
+      this.worktrees = { ...worktreeState(), list: old.list, machine: old.machine };
+      return cx.notify();
+    }
+    this.follow = found;
+    this.requests = []; this.merged = []; this.upstream = null; this.order = null; this.at = 0; this.error = null;
+    this.asked = 0;
+    if (found) this.refresh(cx, -1, false); // its cache at once, then ask when due
+    else this.error = "No GitLab or GitHub repo in the focused terminal's folder.";
+    cx.notify();
   }
 
   // The project this panel shows: props.repo pins it; without one it follows the focus.
@@ -288,12 +297,12 @@ export default class ForgeRequests extends View {
   }
 
   // The checkout it works in: props.folder when pinned, else the focused folder. The
-  // follow case takes it from the resolved project, not this.place: while a new folder's
-  // project is still being resolved, this.place is already the new folder but this.follow
-  // (the rows on screen, their merge shas) is the old project's — a deploy check now
-  // would run the old project's check in the new folder.
+  // follow case takes it from the resolved project, not the focused place: while a new
+  // folder's project is still being resolved, the focus is already on the new folder but
+  // this.follow (the rows on screen, their merge shas) is the old project's — a deploy
+  // check now would run the old project's check in the new folder.
   folderFor(project) {
-    return this.pinned ? checkoutOf((props() ?? {}).folder, spaces(), project.on, project.repo) : (project.folder ?? null);
+    return folderOf({ pinned: this.pinned, project, folder: (props() ?? {}).folder, spaces: spaces() });
   }
 
   // Where the agents are, from Herdr (cheap; read again on every render).
@@ -319,9 +328,11 @@ export default class ForgeRequests extends View {
     if (!worktreesDue(this.worktrees, this.merged)) return;
     const project = this.project();
     if (!project?.repo) return;
-    const folder = this.folderFor(project);
+    // The folder and the state object are taken together: a checkout swap before the spawn
+    // runs leaves this listing writing to the old object, not the new one.
+    const folder = this.folderFor(project), w = this.worktrees;
     cx.spawn(async (cx) => {
-      await listWorktrees(this.worktrees, { folder, on: project.on }, H);
+      await listWorktrees(w, { folder, on: project.on }, H);
       cx.notify();
     });
   }
@@ -722,7 +733,8 @@ export default class ForgeRequests extends View {
     const header = this.chrome.header(t, {
       title: `Open ${terms.request}s`, count: usable ? this.requests.length : null, sub: repo,
       at: this.at ? this.at * 1000 : null, loading: this.loading,
-      onRefresh: usable ? (cx) => this.refresh(cx, 0, true) : null,
+      // Following: also forget the places remembered, so the focused one is looked up again.
+      onRefresh: usable ? (cx) => { if (!this.pinned) focusForget(this.focus); this.refresh(cx, 0, true); } : null,
     });
     if (this.chrome.collapsed()) return v_flex().id("requests").size_full().min_h(0).bg(t.background).child(header);
 
