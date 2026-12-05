@@ -117,11 +117,15 @@ export default class ForgeRequests extends View {
 
   // ---- one upstream request, as a dialog ----
   //
-  // props.upstream = { provider, host, repo, remote, on }: `repo` is our fork (the
-  // upstream-* commands resolve its parent), `remote` the parent's name: the header's, and
-  // every command's last argument, so forge.py refuses if the fork's upstream is now another
-  // project (#12 there is a different request); props.iid: the request's number there. Everything offered here (comment, close/reopen,
-  // ready/draft) is allowed to the request's author on a public upstream; merge isn't.
+  // props.upstream = { provider, host, repo, remote, on }.
+  //   `repo`: our fork. The upstream-* commands resolve its parent.
+  //   `remote`: the parent's name. It is shown in the header and sent as every command's last argument.
+  //   forge.py refuses the command if the fork's upstream is now another project, because request #12
+  //   there is a different request. forge.py refuses the writes without `remote`, so the dialog
+  //   offers none when it is unset.
+  // props.iid: the request's number on the upstream.
+  // Everything offered here (comment, close/reopen, ready/draft) is allowed to the request's author
+  // on a public upstream; merge isn't.
 
   initUpstream(up, iid, cx) {
     this.up = up;
@@ -157,12 +161,13 @@ export default class ForgeRequests extends View {
   }
 
   // One write (comment, close/reopen, ready/draft), then the conversation as it is now.
-  // One command is in flight per dialog, which is what makes upstreamWritten's outcomes
-  // right together: this returns at once while busy; the write buttons are off while busy
-  // and until a conversation is shown, which only the one load or an earlier write sets;
-  // and the reload after an unconfirmed write runs inside this busy span.
+  // Only one command is in flight per dialog. That is what keeps upstreamWritten's outcomes consistent:
+  //  - this method returns at once while busy (or without the upstream's name, see initUpstream);
+  //  - the write buttons are off while busy, and until a conversation is shown (only the first
+  //    load or an earlier write sets one);
+  //  - the reload after an unconfirmed write runs inside the same busy span.
   upstreamWrite(cmd, cx) {
-    if (this.busy) return;
+    if (this.busy || !this.up.remote) return;
     this.busy = true;
     this.notice = null;
     cx.notify();
@@ -189,7 +194,8 @@ export default class ForgeRequests extends View {
     const repo = this.show?.repo ?? this.up.remote ?? this.up.repo;
     const open = p?.state === "open" || p?.state === "opened";
     const state = open ? "Open" : p?.state === "merged" ? "Merged" : "Closed";
-    const canWrite = Boolean(p) && !this.busy;
+    const named = Boolean(this.up.remote); // forge.py refuses the writes without it
+    const canWrite = Boolean(p) && !this.busy && named;
     const btn = (id, label, onClick, opts) => canWrite
       ? button(t, id, label, onClick, opts)
       : div().id(id).flex_none().px(8).py(2).rounded(5).bg(t.raised).opacity(0.5).text_size(11.5).text_color(t.dim).child(label);
@@ -203,6 +209,8 @@ export default class ForgeRequests extends View {
       .when(Boolean(this.error), (e) => e.child(div().px(14).pb(4).text_size(11.5).text_color(t.ansi1).child(this.error)))
       .when(Boolean(this.notice), (e) => e.child(div().px(14).pb(4).text_size(11.5)
         .text_color(this.notice.error ? t.ansi1 : t.muted).child(this.notice.text)))
+      .when(Boolean(p) && !named, (e) => e.child(div().px(14).pb(4).text_size(11.5).text_color(t.muted)
+        .child("Read only: this dialog wasn't given the upstream's name, so it offers no writes.")))
       .when(!p && !this.error, (e) => e.child(div().px(14).text_size(12).text_color(t.muted).child("Loading…")))
       .when(Boolean(p), (e) => e
         .child(h_flex().gap(8).px(14).pb(6).text_size(11).text_color(t.muted).flex_wrap()

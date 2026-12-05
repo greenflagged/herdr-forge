@@ -4,6 +4,7 @@ import json, os, sqlite3, subprocess, sys, tempfile, time, unittest
 from test_forge import FAKES, NOW, SCRIPT, iso
 
 P = ["github", "github.com", "acme/shop"]
+UP = "up/proj"  # the upstream's name, the writes' last argument
 DAY = 86400000
 URL = "https://github.com/acme/shop"
 
@@ -243,16 +244,16 @@ class GitHub(unittest.TestCase):
         self.assertEqual((out["pr"]["iid"], out["pr"]["state"], out["pr"]["target"]), (34, "open", "main"))
         self.assertEqual([(c["author"], c["kind"]) for c in out["comments"]], [("bo", "comment"), ("sean", "review")])
         self.assertEqual(out["comments"][1]["state"], "changes_requested")
-        out = self.run_forge("upstream-comment", *P, 34, "thanks")
+        out = self.run_forge("upstream-comment", *P, 34, "thanks", UP)
         self.assertIs(out["written"], True)
         self.assertEqual(out["pr"]["iid"], 34)
         self.assertTrue(any("repos/up/proj/issues/34/comments" in c and "thanks" in c for c in self.calls()))
         out = self.run_forge("upstream-state", *P, 34, "close", "Up/Proj")
         self.assertIs(out["written"], True)
         self.assertTrue(any("repos/up/proj/pulls/34" in c and '"state": "closed"' in c for c in self.calls()))
-        self.run_forge("upstream-ready", *P, 34, "1")
+        self.run_forge("upstream-ready", *P, 34, "1", UP)
         self.assertTrue(any("markPullRequestReadyForReview" in c and "id=PR_id" in c for c in self.calls()))
-        self.run_forge("upstream-ready", *P, 34, "0")
+        self.run_forge("upstream-ready", *P, 34, "0", UP)
         self.assertTrue(any("convertPullRequestToDraft" in c for c in self.calls()))
 
     def test_upstream_writes_are_refused_unless_i_opened_the_request(self):
@@ -263,7 +264,7 @@ class GitHub(unittest.TestCase):
                 self.tearDown(); self.setUp()
                 self.routes([gh_parent(), mine, gh_show()])
                 for cmd, arg in (("upstream-comment", "hi"), ("upstream-state", "close"), ("upstream-ready", "0")):
-                    out = self.run_forge(cmd, *P, 34, arg)
+                    out = self.run_forge(cmd, *P, 34, arg, UP)
                     self.assertIn("only its author", out["error"])
                     self.assertIs(out["written"], False)
                 self.assertFalse(any("-X" in c or "mutation(" in c for c in self.calls()), "nothing was written")
@@ -271,41 +272,47 @@ class GitHub(unittest.TestCase):
     def test_upstream_writes_fail_closed_and_compare_logins_ignoring_case(self):
         self.routes([gh_parent(), [r"pullRequest\(number:\$i\)\{id author", {"out": {"data": {
             "viewer": {"login": "ann"}, "repository": there(pullRequest=None)}}}]])
-        out = self.run_forge("upstream-comment", *P, 34, "hi")
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
         self.assertIn("not found", out["error"])
         self.assertIs(out["written"], False)
         self.routes([gh_parent(), gh_mine(viewer="Ann"), gh_show(),
                      [r"repos/up/proj/issues/34/comments", {"out": {"id": 1}}]])
-        self.assertIs(self.run_forge("upstream-comment", *P, 34, "hi")["written"], True)
+        self.assertIs(self.run_forge("upstream-comment", *P, 34, "hi", UP)["written"], True)
 
     def test_upstream_write_answers_say_what_is_known(self):
         self.routes([gh_parent(), gh_mine(), gh_show(),
                      [r"repos/up/proj/issues/34/comments", {"out": []}],
                      [r"repos/up/proj/pulls/34", {"out": {"state": "open"}}]])
         for cmd, arg in (("upstream-comment", "hi"), ("upstream-state", "close")):
-            out = self.run_forge(cmd, *P, 34, arg)
+            out = self.run_forge(cmd, *P, 34, arg, UP)
             self.assertIn("not with what was written", out["error"])
             self.assertNotIn("written", out)
         self.routes([gh_parent(), gh_mine(), [r"repos/up/proj/issues/34/comments", {"err": "HTTP 500"}]])
-        out = self.run_forge("upstream-comment", *P, 34, "hi")
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
         self.assertTrue(out["error"])
         self.assertNotIn("written", out)
         # Written; the re-read failed.
         self.routes([gh_parent(), gh_mine(), [r"pullRequest\(number:\$i\)\{ id number", {"err": "HTTP 502"}],
                      [r"repos/up/proj/issues/34/comments", {"out": {"id": 1}}]])
-        out = self.run_forge("upstream-comment", *P, 34, "hi")
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
         self.assertIs(out["written"], True)
         self.assertIsNone(out["pr"])
         self.assertTrue(out["error"])
 
-    def test_upstream_writes_follow_a_renamed_parent(self):
+    def test_upstream_writes_refuse_a_renamed_parent_until_sent_its_new_name(self):
         self.routes([gh_parent(), gh_search([])])
         self.run_forge("requests", *P, 0, 0)  # remembers up/proj, 9
         self.routes([
             gh_mine(at="new/proj", o="up"), gh_mine(o="new", at="new/proj"), gh_parent("new/proj"),
             gh_show(at="new/proj"),
             [r"repos/new/proj/issues/34/comments", {"out": {"id": 1}}]])
-        out = self.run_forge("upstream-comment", *P, 34, "hi")
+        # Sent with the old name (a dialog opened before the rename): looked up again, then refused.
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
+        self.assertIs(out["written"], False)
+        self.assertIn("is now new/proj", out["error"])
+        self.assertFalse(any("-X" in c for c in self.calls()))
+        # With the name the list now shows, it is written there.
+        out = self.run_forge("upstream-comment", *P, 34, "hi", "new/proj")
         self.assertIs(out["written"], True)
         self.assertEqual(out["repo"], "new/proj")
         writes = [c for c in self.calls() if "-X" in c]
@@ -326,7 +333,7 @@ class GitHub(unittest.TestCase):
         self.assertIn("is now other/proj", out["error"])
         self.assertFalse(any("-f o=other" in c for c in self.calls()), "#34 there is another request")
         replaced()
-        out = self.run_forge("upstream-comment", *P, 34, "hi")
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
         self.assertIs(out["written"], False)
         self.assertIn("is now other/proj", out["error"])
         self.assertFalse(any("-X" in c or "-f o=other" in c for c in self.calls()))
@@ -335,9 +342,11 @@ class GitHub(unittest.TestCase):
         out = self.run_forge("upstream-comment", *P, 34, "hi", "up/proj")
         self.assertIs(out["written"], False)
         self.assertEqual(len(self.calls()), n)
-        # Without it only the id rule holds: the check runs on the new parent.
-        self.run_forge("upstream-ready", *P, 34, "1")
-        self.assertTrue(any("{id author" in c and "-f o=other" in c for c in self.calls()))
+        # Without the name every write refuses before any call.
+        out = self.run_forge("upstream-ready", *P, 34, "1")
+        self.assertIs(out["written"], False)
+        self.assertIn("upstream's name is missing", out["error"])
+        self.assertEqual(len(self.calls()), n)
 
     def test_upstream_show_notices_a_parent_that_is_gone(self):
         self.routes([gh_parent(), [r"pullRequest\(number:\$i\)", MISSING]])
@@ -347,7 +356,7 @@ class GitHub(unittest.TestCase):
 
     def test_upstream_writes_are_refused_for_a_repository_that_is_not_a_fork(self):
         self.routes([[r"isFork", repo(isFork=False, parent=None)]])
-        out = self.run_forge("upstream-comment", *P, 1, "hi")
+        out = self.run_forge("upstream-comment", *P, 1, "hi", UP)
         self.assertIn("isn't a fork", out["error"])
         self.assertIs(out["written"], False)
         self.assertEqual([], [c for c in self.calls() if "up/proj" in c], "nothing was written")

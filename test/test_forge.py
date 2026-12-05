@@ -5,6 +5,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "shared", "forge.py")
 FAKES = os.path.join(ROOT, "test", "fakes")
 P = ["gitlab", "gitlab.com", "acme/shop"]
+UP = "up/shop"  # the upstream's name, the writes' last argument
 NOW = 1_780_000_000_000  # a fixed "now" in ms
 
 
@@ -222,12 +223,12 @@ class Forge(unittest.TestCase):
         self.assertEqual(out["repo"], "up/shop")
         self.assertEqual((out["pr"]["iid"], out["pr"]["state"], out["pr"]["draft"]), (5, "opened", False))
         self.assertEqual([(c["author"], c["system"]) for c in out["comments"]], [("ann", True), ("bo", False)])
-        out = self.run_forge("upstream-comment", *P, 5, "thanks")
+        out = self.run_forge("upstream-comment", *P, 5, "thanks", UP)
         self.assertIsNone(out["error"])
         self.assertIs(out["written"], True)
         self.assertEqual(out["pr"]["iid"], 5)
         self.assertTrue(any("projects/77/merge_requests/5/notes" in c and '"body": "thanks"' in c for c in self.calls()))
-        # The upstream's name the dialog was opened on, in any case, changes nothing.
+        # The upstream's name is compared ignoring letter case: "UP/shop" is the same parent as "up/shop".
         out = self.run_forge("upstream-state", *P, 5, "close", "UP/shop")
         self.assertIs(out["written"], True)
         self.assertTrue(any('"state_event": "close"' in c for c in self.calls()))
@@ -239,7 +240,7 @@ class Forge(unittest.TestCase):
     def test_upstream_writes_are_refused_unless_i_opened_the_request(self):
         self.routes(gl_up(author={"username": "bo"}))
         for cmd, arg in (("upstream-comment", "hi"), ("upstream-state", "close"), ("upstream-ready", "0")):
-            out = self.run_forge(cmd, *P, 5, arg)
+            out = self.run_forge(cmd, *P, 5, arg, UP)
             self.assertIn("opened by bo", out["error"])
             self.assertIs(out["written"], False)
         self.assertFalse(any("-X" in c for c in self.calls()), "nothing was written")
@@ -249,7 +250,7 @@ class Forge(unittest.TestCase):
                           [r"pipelines", {"out": []}], [r"merge_requests\?state=opened", {"out": []}]))
         self.run_forge("requests", *P, 0, 0)  # caches ann as the login
         self.routes(gl_up(login="bo"))
-        out = self.run_forge("upstream-comment", *P, 5, "hi")
+        out = self.run_forge("upstream-comment", *P, 5, "hi", UP)
         self.assertIs(out["written"], False)
         self.assertIn("not bo", out["error"])
         self.assertFalse(any("-X" in c for c in self.calls()))
@@ -265,45 +266,55 @@ class Forge(unittest.TestCase):
             with self.subTest(name):
                 self.tearDown(); self.setUp()
                 self.routes(routes)
-                out = self.run_forge("upstream-comment", *P, 5, "hi")
+                out = self.run_forge("upstream-comment", *P, 5, "hi", UP)
                 self.assertTrue(out["error"])
                 self.assertIs(out["written"], False)
                 self.assertFalse(any("-X" in c for c in self.calls()))
 
+    def test_a_written_upstream_state_drops_the_sent_to_list(self):
+        self.routes(gl_up([r'"state_event": "close"', {"out": {"state": "closed"}}],
+                          [r"merge_requests\?state=opened&author_username=ann", {"out": [mr(5)]}],
+                          [r"pipelines", {"out": []}], [r"merge_requests\?state=opened", {"out": []}]))
+        self.run_forge("requests", *P, 0, 0)
+        self.assertIs(self.run_forge("upstream-state", *P, 5, "close", UP)["written"], True)
+        n = len(self.calls())
+        self.run_forge("requests", *P, 3600, 0)  # everything else is fresh enough
+        self.assertTrue(any("author_username=ann" in c for c in self.calls()[n:]), "the list is read again")
+
     def test_upstream_login_compare_ignores_case(self):
         self.routes(gl_up([r'"body": "hi"', {"out": {"id": 3}}], login="Ann"))
-        out = self.run_forge("upstream-comment", *P, 5, "hi")
+        out = self.run_forge("upstream-comment", *P, 5, "hi", UP)
         self.assertIs(out["written"], True)
 
     def test_upstream_write_answers_say_what_is_known(self):
         # The forge answered with something other than what was written (a redirected POST's GET).
         self.routes(gl_up([r'"body": "hi"', {"out": []}], [r'"state_event": "close"', {"out": {"state": "opened"}}]))
         for cmd, arg in (("upstream-comment", "hi"), ("upstream-state", "close")):
-            out = self.run_forge(cmd, *P, 5, arg)
+            out = self.run_forge(cmd, *P, 5, arg, UP)
             self.assertIn("not with what was written", out["error"])
             self.assertNotIn("written", out, "unconfirmed: neither saved nor not")
         # The write itself failed.
         self.routes(gl_up([r'"body": "hi"', {"err": "500 Internal Server Error (HTTP 500)"}]))
-        out = self.run_forge("upstream-comment", *P, 5, "hi")
+        out = self.run_forge("upstream-comment", *P, 5, "hi", UP)
         self.assertTrue(out["error"])
         self.assertNotIn("written", out)
         # Refused before anything was sent: no forge call at all.
         self.tearDown(); self.setUp()
         for cmd, arg in (("upstream-comment", "  "), ("upstream-state", "shut")):
-            out = self.run_forge(cmd, *P, 5, arg)
+            out = self.run_forge(cmd, *P, 5, arg, UP)
             self.assertIs(out["written"], False)
         self.assertEqual(self.calls(), [])
         # Written, but the re-read failed (last: a 429 starts a backoff).
         self.routes(gl_up([r'"body": "hi"', {"out": {"id": 3}}],
                           [r"merge_requests/5/notes\?sort", {"err": "429 too many requests"}]))
-        out = self.run_forge("upstream-comment", *P, 5, "hi")
+        out = self.run_forge("upstream-comment", *P, 5, "hi", UP)
         self.assertIs(out["written"], True)
         self.assertIsNone(out["pr"])
         self.assertTrue(out["error"])
 
     def test_upstream_writes_are_refused_for_a_project_that_is_not_a_fork(self):
         self.routes([GL_NOT_FORK])
-        out = self.run_forge("upstream-comment", *P, 1, "hi")
+        out = self.run_forge("upstream-comment", *P, 1, "hi", UP)
         self.assertIn("isn't a fork", out["error"])
         self.assertIs(out["written"], False)
         self.assertFalse(any("-X" in c for c in self.calls()), "nothing was written")
@@ -311,14 +322,15 @@ class Forge(unittest.TestCase):
     def test_an_iid_is_not_carried_over_to_another_upstream(self):
         rest = [[r" user$", {"out": {"username": "ann"}}], [r"pipelines", {"out": []}],
                 [r"merge_requests\?state=opened", {"out": []}]]
-        self.routes([GL_FORK, *rest])
+        self.routes([*gl_up(), *rest])
         self.run_forge("requests", *P, 0, 0)  # remembers up/shop, id 77
+        self.assertEqual(self.run_forge("upstream-show", *P, 5, 0, 1)["repo"], "up/shop")  # and its !5
         replaced = [[r"projects/77/", {"err": "404 Project Not Found (HTTP 404)"}],
                     [r"projects/acme%2Fshop$", {"out": {"id": 1, "forked_from_project": {"id": 78, "path_with_namespace": "other/shop"}}}],
                     [r"projects/78/merge_requests/5$", {"out": up_mr()}], *rest]
         self.routes(replaced)
         out = self.run_forge("upstream-show", *P, 5, 0, 1)
-        self.assertIsNone(out["pr"])
+        self.assertEqual((out["repo"], out["pr"], out["comments"]), (None, None, []), "not up/shop's cached !5")
         self.assertIn("is now other/shop", out["error"])
         self.assertFalse(any("projects/78" in c for c in self.calls()), "#5 there is another request")
         # A write's check, the first time it meets the replaced parent, is refused the same way.
@@ -326,7 +338,7 @@ class Forge(unittest.TestCase):
         self.routes([GL_FORK, *rest])
         self.run_forge("requests", *P, 0, 0)
         self.routes(replaced)
-        out = self.run_forge("upstream-comment", *P, 5, "hi")
+        out = self.run_forge("upstream-comment", *P, 5, "hi", UP)
         self.assertIs(out["written"], False)
         self.assertIn("is now other/shop", out["error"])
         self.assertFalse(any("-X" in c or "projects/78" in c for c in self.calls()))
@@ -337,9 +349,13 @@ class Forge(unittest.TestCase):
             self.assertIs(out["written"], False)
             self.assertIn("is now other/shop", out["error"])
         self.assertEqual(len(self.calls()), n)
-        # Without it (an agent calling forge.py) only the id rule holds: the check runs on the new parent.
-        self.run_forge("upstream-ready", *P, 5, "1")
-        self.assertTrue(any("projects/78/merge_requests/5" in c for c in self.calls()))
+        # Without the name (an agent calling forge.py) every write refuses before any call.
+        for cmd, arg in (("upstream-comment", "hi"), ("upstream-state", "close"), ("upstream-ready", "1")):
+            for name in ((), ("",)):
+                out = self.run_forge(cmd, *P, 5, arg, *name)
+                self.assertIs(out["written"], False)
+                self.assertIn("upstream's name is missing", out["error"])
+        self.assertEqual(len(self.calls()), n)
 
     def test_gitlab_upstream_draft_comes_from_the_api(self):
         def show(**kw):
@@ -352,16 +368,16 @@ class Forge(unittest.TestCase):
         # Ready strips every stacked marker.
         self.tearDown(); self.setUp()
         self.routes(gl_up([r'"title"', {"out": {}}], draft=True, title="Draft: [Draft] x"))
-        self.assertIs(self.run_forge("upstream-ready", *P, 5, "1")["written"], True)
+        self.assertIs(self.run_forge("upstream-ready", *P, 5, "1", UP)["written"], True)
         self.assertTrue(any('"title": "x"' in c for c in self.calls()))
         # A draft whose marker we don't know: nothing sent.
         self.tearDown(); self.setUp()
         self.routes(gl_up(draft=True, title="x"))
-        out = self.run_forge("upstream-ready", *P, 5, "1")
+        out = self.run_forge("upstream-ready", *P, 5, "1", UP)
         self.assertIs(out["written"], False)
         self.assertIn("can't tell", out["error"])
         # Already a draft: nothing to write.
-        out = self.run_forge("upstream-ready", *P, 5, "0")
+        out = self.run_forge("upstream-ready", *P, 5, "0", UP)
         self.assertIs(out["written"], True)
         self.assertFalse(any("-X" in c for c in self.calls()))
 
@@ -699,7 +715,7 @@ class Forge(unittest.TestCase):
     def test_a_first_failure_still_has_the_data_keys(self):
         self.routes([[r".", {"err": "boom"}]])
         for cmd, key in [("requests", "requests"), ("pipelines", "pipelines"), ("runners", "runners"), ("milestones", "milestones")]:
-            out = self.run_forge(cmd, *P, 60, 0)
+            out = self.run_forge(cmd, *P, 60, 0, UP)
             self.assertEqual(out[key], [], cmd)
             self.assertIn("boom", out["error"])
         self.assertEqual(self.run_forge("velocity", *P, 60, 0, "12w", NOW, 0)["rows"][0]["values"], [0] * 12)

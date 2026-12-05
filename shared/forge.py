@@ -2009,10 +2009,10 @@ class Project:
         # project that isn't a fork pays nothing per refresh.
         parent, perr = self.upstream_parent(max_age, force)
         if parent.get("repo"):
-            # The inner upstream_parent (in _upstream, on Gone) may drop the "upstream" row while
-            # this cached() is mid-fetch. cached read that row before fetching and never reads it
-            # again: on success the new parent's list is a new row; on failure nothing is stored,
-            # so the next read fetches.
+            # `_upstream` calls upstream_parent again when the forge says the parent is Gone. That
+            # call may drop the "upstream" row while this cached() is mid-fetch. cached() read that
+            # row before fetching and never reads it again. On success, the new parent's list is
+            # stored as a new row. On failure nothing is stored, so the next read fetches.
             fetch = lambda: self._upstream(lambda par: self.forge.upstream_requests(
                 par, self._me(max_age, force) if self.forge.upstream_by_login else None))
             upstream, _, uerr = self.cached("upstream", max_age, fetch, {"repo": parent["repo"], "requests": []}, force)
@@ -2076,8 +2076,14 @@ class Project:
 
     def upstream_show(self, iid, max_age, force, expect=None):
         fetch = lambda: self._upstream(lambda par: self.forge.upstream_show(iid, par), same=True, expect=expect)
-        data, at, err = self.cached(f"upstream-show:{iid}", max_age, fetch,
-                                    {"repo": None, "pr": None, "comments": []}, force)
+        none = {"repo": None, "pr": None, "comments": []}
+        data, at, err = self.cached(f"upstream-show:{iid}", max_age, fetch, none, force)
+        if err and data.get("repo"):
+            # A failed fetch answers the row cached() read before it. When the parent changed
+            # meanwhile, that row is another project's conversation: don't show it.
+            now = ((self.peek("upstream-parent") or ({},))[0].get("repo") or "").casefold()
+            if now != data["repo"].casefold():
+                data = none
         return {"repo": data.get("repo"), "pr": data.get("pr"), "at": at, "error": err,
                 "comments": [{**c, "author": one_line(c.get("author")), "body": plain_text(c.get("body"))}
                              for c in data.get("comments") or []]}
@@ -2089,6 +2095,8 @@ class Project:
     # absent, the write may have been sent and whether it landed isn't known.
     def upstream_write(self, iid, write, bad=None, expect=None):
         try:
+            if not expect:  # without it, #12 could be written on a parent the caller never saw
+                raise RuntimeError("the upstream's name is missing: the upstream-* writes take it as their last argument")
             if bad:
                 raise RuntimeError(bad)
             parent, req = self._upstream(lambda par: (par, self.forge.upstream_mine(iid, par)), same=True, expect=expect)
@@ -2102,7 +2110,7 @@ class Project:
             return {"error": str(e) or type(e).__name__, "written": False}
         # Any other failure of the write reaches main as {error}: sent or not, we can't tell.
         try:
-            self.drop(f"upstream-show:{iid}")
+            self.drop(f"upstream-show:{iid}", "upstream")  # the "Sent to" list shows its state too
             out = self.upstream_show(iid, 0, True, expect)
         except Exception as e:  # it was written: whatever fails now is the re-read failing
             out = {"repo": parent["repo"], "pr": None, "comments": [], "at": 0, "error": str(e) or type(e).__name__}
@@ -3031,8 +3039,9 @@ def main(argv):
         "requests": lambda: p.requests(age(0), force(1)),
         # The project a fork came from: its conversation for one of my requests, and the
         # writes a request's author may make there (comment, close/reopen, ready/draft).
-        # Optional last argument: the upstream's name the caller is looking at (refused when
-        # this fork's upstream is now another one).
+        # Last argument: the upstream's name the caller is looking at. The command refuses when
+        # this fork's upstream is now another one. The three writes refuse without it; for
+        # upstream-show it is optional.
         "upstream-show": lambda: p.upstream_show(int(a[0]), age(1), force(2), arg(3)),
         "upstream-comment": lambda: p.upstream_comment(int(a[0]), a[1], arg(2)),
         "upstream-state": lambda: p.upstream_state(int(a[0]), a[1], arg(2)),
