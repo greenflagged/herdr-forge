@@ -349,7 +349,7 @@ you've cloned, give the tab bar a button that runs `run("mod.open", { name: "for
   before merging. Review your own prompts the same way.
 - **Programs:** `python3` (or `python` on Windows) and `glab` or `gh` on the machine with your forge login, `git` in your checkouts
   (commit counts, and a worktree for ✦ Get merged and ✦ Fix conflicts), and PowerShell on Windows for worktrees.
-  Links open through Herdr itself (`cx.open_url`), so nothing else is needed for them.
+  Links open through Herdr itself (`cx.open_url`), so nothing else is needed for them. The panels open only `http`/`https` links.
 - **Files**, on each machine the panels talk to the forge from, readable only by you:
   - `~/.local/share/herdr-forge/` (or `$HERDR_FORGE_HOME`): the panels' helper script and one SQLite
     database per project caching what they show, including issue text and comments.

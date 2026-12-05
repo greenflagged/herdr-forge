@@ -5,7 +5,7 @@ import {
 } from "herdr";
 import { CI, forgeClient, projectOf, actionList, matches, runAction, describe, actionLabel, fill, ago, agoAt,
   parseRemote, providerForHost, runScript, RESOLVE, RESOLVE_PS, parseFields,
-  sameRepo, focusTracker, focusStep, focusLook, focusForget } from "./lib.js";
+  sameRepo, focusTracker, focusStep, focusLook, focusForget, openLink } from "./lib.js";
 import { Chrome, button, chip, note, pill, staleError } from "./ui.js";
 import { liveAgents, ownersOf, withShared, askTarget, placesOf, lookState, claimLooks, lookAt } from "./agents.js";
 import {
@@ -183,7 +183,7 @@ export default class ForgeRequests extends View {
       .child(h_flex().gap(8).items_center().px(14).pt(12).pb(6)
         .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold()
           .child(p ? `${terms.reqPrefix}${p.iid} ${p.title}` : `Upstream ${terms.request}`))
-        .child(button(t, "up-open", "↗", (cx) => p && cx.open_url(p.url), { tooltip: `Open on ${terms.name}` }))
+        .child(button(t, "up-open", "↗", (cx) => openLink(cx, p?.url), { tooltip: `Open on ${terms.name}` }))
         .child(button(t, "up-close", "Close", () => closeOverlay(props().overlay), { tooltip: "Close this dialog" })))
       .when(Boolean(this.error), (e) => e.child(div().px(14).pb(4).text_size(11.5).text_color(t.ansi1).child(this.error)))
       .when(!p, (e) => e.child(div().px(14).text_size(12).text_color(t.muted).child("Loading…")))
@@ -230,11 +230,12 @@ export default class ForgeRequests extends View {
             }, { tone: "primary", tooltip: "Posts a comment on the upstream request" })))));
   }
 
-  // Without props.repo the panel follows the focused terminal. A place seen in the last
-  // 5 minutes (FOCUS_MEMO), or one sitting at a known checkout's top folder, costs nothing;
-  // a new folder is resolved (one RESOLVE run). The same repo in the same checkout changes
-  // nothing. Another checkout of the same repo (a linked worktree, another clone) only
-  // changes the folder actions run in: the lists stay and nothing is fetched again.
+  // Without props.repo the panel follows the focused terminal.
+  // - A place seen in the last 5 minutes (FOCUS_MEMO), or one at a known checkout's top folder, costs nothing.
+  // - A new folder is resolved (one RESOLVE run).
+  // - The same repo in the same checkout changes nothing.
+  // - Another checkout of the same repo (a linked worktree, another clone) only changes the folder actions run in.
+  //   The lists stay and nothing is fetched again.
   followFocus(cx) {
     if (this.pinned) return;
     const where = focusedPlace();
@@ -259,7 +260,10 @@ export default class ForgeRequests extends View {
     if (how === "same") return;
     if (how === "checkout") {
       // A fresh worktree state, so a listing still running in the old folder writes to an
-      // object nobody reads; its list stays on screen until the new folder's lands.
+      // object nobody reads. The old list stays on screen until a listing in the new folder
+      // succeeds. For another clone (not a linked worktree) that list is the other clone's
+      // worktrees, and listWorktrees keeps it when a listing fails, so its Clean up rows can
+      // stay until one succeeds.
       const old = this.worktrees;
       this.follow = found;
       this.worktrees = { ...worktreeState(), list: old.list, machine: old.machine };
@@ -321,6 +325,13 @@ export default class ForgeRequests extends View {
     });
   }
 
+  // The header's refresh button: fetch now. Following, it also forgets the places
+  // remembered, so the focused one is looked up again on the next tick.
+  reload(cx) {
+    if (!this.pinned) focusForget(this.focus);
+    this.refresh(cx, 0, true);
+  }
+
   // Lists the checkout's worktrees, so a merged request whose worker already exited still
   // gets Clean up for the worktree it left. One git call on the forge machine, every couple
   // of minutes while merged requests are listed.
@@ -328,8 +339,8 @@ export default class ForgeRequests extends View {
     if (!worktreesDue(this.worktrees, this.merged)) return;
     const project = this.project();
     if (!project?.repo) return;
-    // The folder and the state object are taken together: a checkout swap before the spawn
-    // runs leaves this listing writing to the old object, not the new one.
+    // Read the folder and the state object in the same step, so they always belong to the same checkout.
+    // If the checkout is swapped before the spawn runs, this listing still writes to the old object, not the new one.
     const folder = this.folderFor(project), w = this.worktrees;
     cx.spawn(async (cx) => {
       await listWorktrees(w, { folder, on: project.on }, H);
@@ -585,7 +596,7 @@ export default class ForgeRequests extends View {
     return div().id(`ci-${r.iid}`).flex_none().px(2).rounded(3).text_size(12).text_color(color).cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .tooltip(`CI ${ci.status.replace(/_/g, " ")}${what}${when}`)
-      .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(ci.url); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openLink(cx, ci.url); })
       .child(glyph ?? svg(SPINNER).size(11).text_color(color).spin(900));
   }
 
@@ -689,7 +700,7 @@ export default class ForgeRequests extends View {
         if (on) this.hovered = m.iid; else if (this.hovered === m.iid) this.hovered = null;
         cx.notify();
       })
-      .on_click((_e, cx) => cx.open_url(m.url))
+      .on_click((_e, cx) => openLink(cx, m.url))
       .child(h_flex().gap(6).items_center()
         .child(div().flex_none().text_size(11).text_color(t.dim).child(`${terms.reqPrefix}${m.iid}`))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(m.title ?? ""))
@@ -733,8 +744,7 @@ export default class ForgeRequests extends View {
     const header = this.chrome.header(t, {
       title: `Open ${terms.request}s`, count: usable ? this.requests.length : null, sub: repo,
       at: this.at ? this.at * 1000 : null, loading: this.loading,
-      // Following: also forget the places remembered, so the focused one is looked up again.
-      onRefresh: usable ? (cx) => { if (!this.pinned) focusForget(this.focus); this.refresh(cx, 0, true); } : null,
+      onRefresh: usable ? (cx) => this.reload(cx) : null,
     });
     if (this.chrome.collapsed()) return v_flex().id("requests").size_full().min_h(0).bg(t.background).child(header);
 
@@ -841,7 +851,7 @@ export default class ForgeRequests extends View {
               if (on) this.hovered = r.iid; else if (this.hovered === r.iid) this.hovered = null;
               cx.notify();
             })
-            .on_click((_e, cx) => cx.open_url(r.url))
+            .on_click((_e, cx) => openLink(cx, r.url))
             .child(h_flex().gap(6).items_center()
               .child(div().flex_none().text_size(11).text_color(t.dim).child(`${terms.reqPrefix}${r.iid}`))
               .when(Boolean(r.draft), (e) => e.child(chip(t, "Draft")))

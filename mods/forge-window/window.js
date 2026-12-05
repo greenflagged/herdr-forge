@@ -145,9 +145,9 @@ export function projectFrom(fields, remote, on, providerForHost, forges) {
 export const usableProject = (p) => Boolean(p && typeof p === "object" && !p.none && p.provider && p.host && p.repo);
 
 // What the bar does with the project the focus landed on. "stay": it isn't one Forge can
-// open, or it is the repo already shown, in whichever checkout (the window keeps the first
-// checkout of a repo: only a Requests panel that follows the focus switches folder).
-// "show": another repo.
+// open, or it is the repo already shown, in whichever checkout (the layout keeps the first
+// checkout of a repo; a panel that follows the focus itself, such as Velocity with no
+// folder or a Requests panel with no repo, still switches). "show": another repo.
 export const barLanding = (project, current) =>
   (!usableProject(project) || sameRepo(project, current) ? "stay" : "show");
 

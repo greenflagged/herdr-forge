@@ -151,11 +151,11 @@ export default class Forge extends View {
     cx.timer.every(2000, (cx) => { if (this.configReady) this.followFocus(cx); });
   }
 
-  // Another checkout of the repo already shown (a linked worktree, another clone) is left
-  // alone on purpose: following it would rewrite the layout, which reloads every panel on
-  // each move between worktrees. The window keeps the first checkout; a Requests panel
-  // that follows the focus switches its folder on its own. A place seen in the last
-  // 5 minutes (FOCUS_MEMO) is not looked up again.
+  // The window ignores another checkout of the repo it already shows (a linked worktree, another clone).
+  // Following it would rewrite the layout, and that reloads every panel on each move between worktrees.
+  // So the window's layout keeps the first checkout. Panels that follow the focus themselves still switch:
+  // a Requests panel without a repo, and Velocity when the project has no folder.
+  // A place seen in the last 5 minutes (FOCUS_MEMO) is not looked up again when the focus moves back to it.
   followFocus(cx) {
     const where = focusedFolder();
     const step = focusStep(this.focus, where); // no claim on "nowhere": a look already running still lands

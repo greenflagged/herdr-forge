@@ -255,7 +255,10 @@ function requestsPanel() {
     props: () => ({}), appHome: () => "/app", window: () => ({ platform: "linux" }), agents: () => [], terminals: () => [],
     readTextFile: async () => { throw new Error("no forge.json"); },
     focused: () => (focus.cwd ? focus : null), spaces: () => [{ id: "s", machine: null, folder: "/src" }], panes: () => [],
-    exec: async (_bin, _args, opts) => {
+    exec: async (_bin, args, opts) => {
+      if (args?.[0] === "worktree") { // WORKTREE_LIST: the checkout, then one linked worktree
+        return { code: 0, stdout: `worktree ${opts.cwd}\nHEAD a1\nbranch refs/heads/main\n\nworktree /wt/shop-x\nHEAD b2\nbranch refs/heads/x\n` };
+      }
       calls.push(opts.cwd);
       const repo = opts.cwd.startsWith("/src/other") ? "acme/other" : "acme/shop";
       const top = opts.cwd.startsWith("/wt/") ? opts.cwd.split("/").slice(0, 3).join("/") : `/src/${repo.split("/")[1]}`;
@@ -315,4 +318,32 @@ test("Requests panel: no focused terminal clears the project and says so", async
   await tick();
   assert.equal(view.follow, null);
   assert.match(view.error, /Focus a terminal/);
+});
+
+test("Requests panel: a worktree listing scheduled before a checkout swap writes to the old state", async () => {
+  const { view, focus, tick } = requestsPanel();
+  focus.cwd = "/src/shop";
+  await tick();
+  view.merged = [{ iid: 1 }];
+  const tasks = [];
+  const cx = { notify() {}, spawn: (fn) => tasks.push(fn) };
+  view.lookAtWorktrees(cx); // scheduled in /src/shop, not run yet
+  const old = view.worktrees;
+  view.land({ ...shop, folder: "/wt/shop-fix" }, cx); // the swap lands first
+  while (tasks.length) await tasks.shift()(cx);
+  assert.equal(old.folder, "/src/shop", "the listing wrote to the state it was scheduled with");
+  assert.notEqual(view.worktrees, old);
+  assert.notEqual(view.worktrees.folder, "/src/shop", "the new checkout's state holds no listing from the old folder");
+});
+
+test("Requests panel: the refresh button forgets the remembered places, so the same place is looked up again", async () => {
+  const { view, focus, calls, tick } = requestsPanel();
+  focus.cwd = "/src/shop";
+  await tick();
+  const looks = calls.length;
+  view.reload({ notify() {} });
+  assert.equal(view.refreshed, 2, "and fetches now");
+  await tick();
+  assert.equal(calls.length, looks + 1, "one lookup for the place that didn't move");
+  assert.equal(view.follow.repo, "acme/shop");
 });

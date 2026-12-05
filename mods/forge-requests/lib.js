@@ -95,14 +95,18 @@ export const focusKey = (where) => (where ? placeKey(where.on ?? null, where.cwd
 export const sameRepo = (a, b) => Boolean(a && b && a.provider === b.provider && a.host === b.host
   && a.repo === b.repo && (a.on ?? null) === (b.on ?? null));
 
-export const FOCUS_MEMO = 5 * 60 * 1000; // how long a place's project is remembered (ms)
-// first: the key to start from. The Forge bar passes the current place's, so its first
-// tick isn't a move; a view that passes nothing acts on its first tick, even with no focus.
+// How long a remembered project is reused when the focus moves to its place (ms). The age
+// is checked only on a move: while the focus stays on one place nothing is looked up again,
+// however old the memo, until the focus moves or focusForget runs.
+export const FOCUS_MEMO = 5 * 60 * 1000;
+// Tracks which place the view last saw focused. first: the key to start from.
+// The Forge bar passes the current place's key, so its first tick is not a move.
+// A view that passes nothing acts on its first tick, even when nothing is focused.
 export function focusTracker(first = null) { return { key: first, token: 0, seen: new Map() }; }
 
 // One tick. where: the focused place or null. Answers what the view does now:
 //   { do: "none" }                  the focus hasn't moved
-//   { do: "nowhere" }               it moved to no terminal (claimOnNone: looks still running are dropped)
+//   { do: "nowhere" }               focus moved to no terminal; with claimOnNone, any lookup still running is dropped
 //   { do: "land", found }           a place whose project is remembered: no lookup
 //   { do: "resolve", token, key }   look it up, then give the answer to focusResolved
 export function focusStep(tr, where, { claimOnNone = false, now = Date.now() } = {}) {
@@ -116,11 +120,11 @@ export function focusStep(tr, where, { claimOnNone = false, now = Date.now() } =
   return { do: "resolve", token, key };
 }
 
-// The end of a lookup. found: the project, or null for none; failed: it threw.
-// Answers null to drop it (the focus moved on, or it failed: then the next tick looks
-// again), else { found }. Only a project is remembered, under the place and under its
-// checkout's top folder; "no project" never is, so a folder that becomes a repo is seen
-// on the next move to it.
+// The end of a lookup. found: the project, or null for none; failed: the lookup threw.
+// Answers null (drop it) when the focus moved on or the lookup failed; after a failure the next tick looks again.
+// Otherwise answers { found }.
+// Only a project is remembered, under the place and under its checkout's top folder.
+// "No project" is never remembered, so a folder that becomes a repo is seen on the next move to it.
 export function focusResolved(tr, token, key, found, { failed = false, now = Date.now() } = {}) {
   if (token !== tr.token) return null;
   if (failed) { tr.key = null; return null; }
@@ -140,9 +144,9 @@ export async function focusLook(tr, step, lookup, { now } = {}) {
   return focusResolved(tr, step.token, step.key, found, { failed, now });
 }
 
-// Forget what was remembered and look at the focused place again on the next tick. A look
-// still running is dropped too (the token moves on), or its answer, asked before the
-// forget, would be remembered again.
+// Forgets every remembered place, so the next tick looks up the focused place again.
+// A lookup still running is dropped too (the token moves on). Otherwise its late answer,
+// requested before the forget, would be remembered again.
 export function focusForget(tr) { tr.seen.clear(); tr.key = null; tr.token++; }
 
 // ---- running forge.py ----
@@ -449,11 +453,19 @@ export function tzArg(now = Date.now(), days = 30) {
   return offs.join(",");
 }
 
+// An absolute http(s) URL: the only kind of link the mods open.
+export const isWebUrl = (url) => /^https?:\/\//.test(String(url ?? ""));
+
+// Opens a link through Herdr (cx.open_url), but only an absolute http(s) URL. Anything else
+// (empty, javascript:, file:, a custom scheme) is dropped: links come from the forge, and some
+// are set by third parties, such as a commit status's target URL or a pipeline's link.
+export function openLink(cx, url) { if (isWebUrl(url)) cx.open_url(url); }
+
 // Opens a URL through the platform's own commands. The mods use Herdr's `cx.open_url(url)`
 // instead (it hands the URL to the system opener itself); this stays for callers without a
 // context, where PowerShell 7 or powershell.exe is the Windows fallback.
 export function openUrl(exec, url) {
-  if (!/^https?:\/\//.test(url ?? "")) return;
+  if (!isWebUrl(url)) return;
   // Windows has neither xdg-open nor open: PowerShell opens the default browser there.
   const viaPs = () => exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command",
     "Start-Process -FilePath '" + String(url).replace(/'/g, "''") + "'"])
