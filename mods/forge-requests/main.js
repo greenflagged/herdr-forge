@@ -14,7 +14,7 @@ import {
 } from "./cleanup.js";
 import {
   defaultActions, mergeTip, mergeBlocked, checkoutOf, itemOf, askText,
-  orderFacts, migrationPattern, clashText, nothingToCleanText,
+  orderFacts, migrationPattern, clashText, nothingToCleanText, upstreamLoaded, upstreamWritten,
 } from "./requests.js";
 
 // Open merge requests (GitLab) / pull requests (GitHub) for one project, through forge.py,
@@ -95,7 +95,8 @@ export default class ForgeRequests extends View {
     this.look = lookState();  // git: place key -> { branch, remote, head, top, linked, at }
     this.merged = [];         // merged lately (forge.py `merged`), newest first
     this.mergedError = null;
-    this.upstream = null;     // { repo, requests }: PRs I sent to this fork's upstream (read-only)
+    this.upstream = null;     // { repo, requests }: PRs I sent to this fork's upstream (each opens a dialog)
+    this.upstreamError = null; // why that list couldn't be read (forge.py's upstream_error)
     this.checks = checkState(); // checks: merge sha -> { state: "yes"|"no"|"error", text, at } from props.deploy
     this.shownMerged = [];    // the merged rows on screen, from the last render
     this.worktrees = worktreeState(); // the checkout's linked worktrees (parseWorktrees)
@@ -117,8 +118,9 @@ export default class ForgeRequests extends View {
   // ---- one upstream request, as a dialog ----
   //
   // props.upstream = { provider, host, repo, remote, on }: `repo` is our fork (the
-  // upstream-* commands resolve its parent), `remote` the parent's name for the header;
-  // props.iid: the request's number there. Everything offered here (comment, close/reopen,
+  // upstream-* commands resolve its parent), `remote` the parent's name: the header's, and
+  // every command's last argument, so forge.py refuses if the fork's upstream is now another
+  // project (#12 there is a different request); props.iid: the request's number there. Everything offered here (comment, close/reopen,
   // ready/draft) is allowed to the request's author on a public upstream; merge isn't.
 
   initUpstream(up, iid, cx) {
@@ -128,26 +130,37 @@ export default class ForgeRequests extends View {
     this.show = null;     // { repo, pr, comments, at, error }
     this.error = null;
     this.busy = false;    // a write or reload in flight
-    this.notice = null;
+    this.notice = null;   // { text, error } after a write
     this.comment = TextareaState.new({ placeholder: "Comment (posted on the upstream)", rows: 3 });
     this.load(cx, 0, false);
   }
 
+  // Called once, from initUpstream: don't add another caller (see upstreamWrite).
   load(cx, maxAge, force) {
     cx.spawn(async (cx) => {
-      try {
-        const out = await this.forge(["upstream-show", this.up.provider, this.up.host, this.up.repo, this.iid, maxAge, force ? 1 : 0],
-          { on: this.up.on });
-        if (out?.pr || out?.comments) this.show = out;
-        this.error = out?.error ?? null;
-      } catch (e) {
-        this.error = message(e);
-      }
+      await this.readShow(maxAge, force);
       cx.notify();
     });
   }
 
+  // The conversation; an answer without this request (an error) keeps what is shown.
+  async readShow(maxAge, force) {
+    try {
+      const out = await this.forge(["upstream-show", this.up.provider, this.up.host, this.up.repo, this.iid, maxAge, force ? 1 : 0,
+        this.up.remote ?? ""], { on: this.up.on });
+      const r = upstreamLoaded(this.show, out, this.iid);
+      this.show = r.show;
+      this.error = r.error;
+    } catch (e) {
+      this.error = message(e);
+    }
+  }
+
   // One write (comment, close/reopen, ready/draft), then the conversation as it is now.
+  // One command is in flight per dialog, which is what makes upstreamWritten's outcomes
+  // right together: this returns at once while busy; the write buttons are off while busy
+  // and until a conversation is shown, which only the one load or an earlier write sets;
+  // and the reload after an unconfirmed write runs inside this busy span.
   upstreamWrite(cmd, cx) {
     if (this.busy) return;
     this.busy = true;
@@ -155,13 +168,13 @@ export default class ForgeRequests extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const out = await this.forge(cmd, { on: this.up.on });
-        if (out?.pr || out?.comments) this.show = out;
-        if (out?.error) throw new Error(out.error);
-        if (cmd[0] === "upstream-comment") this.comment.set_value("");
-        this.notice = "Saved";
-      } catch (e) {
-        this.notice = message(e);
+        let out = null, thrown = null;
+        try { out = await this.forge(cmd, { on: this.up.on }); } catch (e) { thrown = message(e); }
+        const r = upstreamWritten(this.show, out, this.iid, thrown);
+        this.show = r.show;
+        this.notice = r.notice;
+        if (r.clear && cmd[0] === "upstream-comment") this.comment.set_value("");
+        if (r.reload) await this.readShow(0, true); // it may have landed: show whether it did
       } finally {
         this.busy = false;
         cx.notify();
@@ -180,15 +193,17 @@ export default class ForgeRequests extends View {
     const btn = (id, label, onClick, opts) => canWrite
       ? button(t, id, label, onClick, opts)
       : div().id(id).flex_none().px(8).py(2).rounded(5).bg(t.raised).opacity(0.5).text_size(11.5).text_color(t.dim).child(label);
-    const wcmd = (kind, extra) => [kind, this.up.provider, this.up.host, this.up.repo, this.iid, ...extra];
+    const wcmd = (kind, extra) => [kind, this.up.provider, this.up.host, this.up.repo, this.iid, ...extra, this.up.remote ?? ""];
     return v_flex().id("upstream-pr").size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .child(h_flex().gap(8).items_center().px(14).pt(12).pb(6)
         .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold()
           .child(p ? `${terms.reqPrefix}${p.iid} ${p.title}` : `Upstream ${terms.request}`))
-        .child(button(t, "up-open", "↗", (cx) => p && cx.open_url(p.url), { tooltip: `Open on ${terms.name}` }))
+        .when(Boolean(p?.url), (e) => e.child(button(t, "up-open", "↗", (cx) => cx.open_url(p.url), { tooltip: `Open on ${terms.name}` })))
         .child(button(t, "up-close", "Close", () => closeOverlay(props().overlay), { tooltip: "Close this dialog" })))
       .when(Boolean(this.error), (e) => e.child(div().px(14).pb(4).text_size(11.5).text_color(t.ansi1).child(this.error)))
-      .when(!p, (e) => e.child(div().px(14).text_size(12).text_color(t.muted).child("Loading…")))
+      .when(Boolean(this.notice), (e) => e.child(div().px(14).pb(4).text_size(11.5)
+        .text_color(this.notice.error ? t.ansi1 : t.muted).child(this.notice.text)))
+      .when(!p && !this.error, (e) => e.child(div().px(14).text_size(12).text_color(t.muted).child("Loading…")))
       .when(Boolean(p), (e) => e
         .child(h_flex().gap(8).px(14).pb(6).text_size(11).text_color(t.muted).flex_wrap()
           .child(div().text_color(open ? t.ansi2 : t.ansi5).child(state))
@@ -203,8 +218,7 @@ export default class ForgeRequests extends View {
             ? btn("up-ready", "Ready for review", (cx) => this.upstreamWrite(wcmd("upstream-ready", ["1"]), cx),
               { tooltip: "Marks the request ready on the upstream" })
             : btn("up-draft", "Convert to draft", (cx) => this.upstreamWrite(wcmd("upstream-ready", ["0"]), cx),
-              { tooltip: "Marks the request as a draft on the upstream" }))
-          .when(Boolean(this.notice), (e2) => e2.child(div().text_size(11.5).text_color(this.notice === "Saved" ? t.muted : t.ansi1).child(this.notice))))
+              { tooltip: "Marks the request as a draft on the upstream" })))
         .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().px(14).gap(6)
           .when(Boolean(p.body), (e2) => e2.child(v_flex().gap(2).p(8).rounded(6).bg(t.raised)
             .child(div().text_size(11).text_color(t.dim).child(`${p.author ?? ""} opened this`))
@@ -244,7 +258,7 @@ export default class ForgeRequests extends View {
     this.place = where;
     if (!where) {
       this.focusToken++;
-      if (this.follow) { this.follow = null; this.requests = []; this.merged = []; this.upstream = null; this.order = null; this.at = 0; }
+      if (this.follow) { this.follow = null; this.requests = []; this.merged = []; this.upstream = null; this.upstreamError = null; this.order = null; this.at = 0; }
       this.error = "Focus a terminal in a GitLab or GitHub repo.";
       return cx.notify();
     }
@@ -256,7 +270,7 @@ export default class ForgeRequests extends View {
       if (token !== this.focusToken) return; // the focus moved on while resolving
       if (sameRepo(found, this.follow)) return; // the same repo: nothing to do
       this.follow = found;
-      this.requests = []; this.merged = []; this.upstream = null; this.order = null; this.at = 0; this.error = null;
+      this.requests = []; this.merged = []; this.upstream = null; this.upstreamError = null; this.order = null; this.at = 0; this.error = null;
       this.asked = 0;
       if (found) this.refresh(cx, -1, false); // its cache at once, then ask when due
       else this.error = "No GitLab or GitHub repo in the focused terminal's folder.";
@@ -270,6 +284,10 @@ export default class ForgeRequests extends View {
   // Open PRs I sent to this fork's upstream, from the last `requests` answer ([]: none,
   // or this project isn't a fork).
   upstreamRequests() { return this.upstream?.requests ?? []; }
+
+  // The "Sent to" section: when there are requests, or the list errored. Never without a
+  // parent (repo null), so a project that isn't a fork never grows the section.
+  showUpstream() { return Boolean(this.upstream?.repo) && (this.upstreamRequests().length > 0 || Boolean(this.upstreamError)); }
 
   // Opens one of my upstream requests as a dialog: its description and conversation, a
   // comment box, Close/Reopen and ready/draft. Everything there is a write its author may
@@ -456,7 +474,10 @@ export default class ForgeRequests extends View {
         // With an error the requests are the last good ones: show both.
         if (mine()) {
           if (Array.isArray(out?.requests)) this.requests = out.requests;
-          if (out?.upstream !== undefined) this.upstream = out.upstream; // { repo, requests } | null
+          if (out?.upstream !== undefined) {
+            this.upstream = out.upstream; // { repo, requests }
+            this.upstreamError = out?.upstream_error ?? null;
+          }
           this.at = out?.at ?? this.at;
           this.error = out?.error ?? null;
         }
@@ -641,9 +662,9 @@ export default class ForgeRequests extends View {
   }
 
   // A request I sent to the upstream project from this fork: number, title, CI, draft and
-  // conflict status, what it targets, and where it came from. No buttons: merging,
-  // rebasing for review or closing it needs the upstream's own access, so only what the
-  // panel can truly do is offered — open it on the forge.
+  // conflict status, what it targets, and where it came from. A click opens its
+  // conversation dialog (comment, close/reopen, ready/draft). Merge and rebase aren't
+  // offered: the upstream would refuse them.
   upstreamRow(t, r, terms) {
     return v_flex().id(`up-${r.iid}`).px(8).py(5).gap(3).rounded(6).cursor_pointer()
       .hover((s) => s.bg(t.hover))
@@ -733,7 +754,7 @@ export default class ForgeRequests extends View {
       body = note(t, `${project.host} isn't a forge this panel supports yet (GitLab, GitHub).`);
     } else if (!repo) {
       body = note(t, "No repo set (props.repo).");
-    } else if (!this.requests.length && !this.merged.length && !this.upstreamRequests().length) {
+    } else if (!this.requests.length && !this.merged.length && !this.showUpstream()) {
       body = this.error ? note(t, this.error, { error: true })
         : note(t, this.loading ? "Loading…" : `No open ${terms.requests.toLowerCase()}.`);
     } else {
@@ -868,14 +889,15 @@ export default class ForgeRequests extends View {
             .when(Boolean(chips), (e) => e.child(chips))
             .children(agentsOf(r).map((a) => this.agentRow(t, r, a)));
         }))
-        // What I sent upstream from this fork. Listed, never acted on: merge and review
-        // happen on the upstream project, where our buttons would be refused.
-        .when(up.length > 0, (e) => e
+        // What I sent upstream from this fork. Listed here, acted on in each one's dialog
+        // (comment, close/reopen, ready/draft); merge and review happen on the upstream.
+        .when(this.showUpstream(), (e) => e
           .child(h_flex().id("upstream-head").gap(4).items_center().px(8).pt(10).pb(2)
             .text_size(11).text_color(t.dim)
-            .tooltip(`Open ${terms.requests.toLowerCase()} you sent to ${this.upstream.repo} from this fork. Merging and reviewing happen there, so this panel only shows them.`)
+            .tooltip(`Open ${terms.requests.toLowerCase()} you sent to ${this.upstream.repo} from this fork. Click one to comment, close or reopen it, or mark it ready or a draft. Merging and reviewing happen there.`)
             .child(div().child(`Sent to ${this.upstream.repo}`))
             .child(div().text_color(t.dim).child(String(up.length))))
+          .when(Boolean(this.upstreamError), (e) => e.child(staleError(t, this.upstreamError)))
           .children(up.map((r) => this.upstreamRow(t, r, terms))))
         .when(recent.length > 0 || Boolean(this.mergedError), (e) => e
           .child(h_flex().id("merged-head").gap(4).items_center().px(8).pt(10).pb(2).rounded(4).cursor_pointer()

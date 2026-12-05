@@ -129,11 +129,11 @@ const out = await this.forge(["pipelines", provider, host, repo, maxAge, force ?
 
 | Command | Answer |
 |---|---|
-| `requests P <maxAge> <force>` | `{requests: [Request], at, error, upstream, upstream_error}`: the open requests. `upstream`: `{repo, requests: [Request]}` — the open requests the logged-in user sent to the project this one forks from (their CI included; `repo` null when this project isn't a fork), or null. It's cached apart, so its `upstream_error` never spoils the list, and vice versa |
-| `upstream-show P <iid> <maxAge> <force>` | `{repo, pr: UpstreamRequest | null, comments: [UpstreamComment], at, error}`: one of my upstream requests' conversation. Fails for a project that isn't a fork |
-| `upstream-comment P <iid> <text>` | the same answer, after posting `<text>` as a comment on the upstream request |
-| `upstream-state P <iid> open\|close` | the same answer, after closing or reopening the upstream request (its author may) |
-| `upstream-ready P <iid> 0\|1` | the same answer, after marking the upstream request ready (1) or a draft (0) |
+| `requests P <maxAge> <force>` | `{requests: [Request], at, error, upstream, upstream_error}`: the open requests. `upstream`: always an object, `{repo, requests: [Request]}` — the open requests the logged-in user sent to the project this one forks from (their CI included; `repo` null when this project isn't a fork, or its parent has never been read). The parent is looked up at most once a day, on a forced read, and when the forge says it's gone, so a project that isn't a fork pays nothing per refresh. The list is cached apart, so its `upstream_error` never spoils the list, and vice versa. `upstream_error` is the list's error, or a failed parent lookup when the list read fine. The panel shows nothing for a `repo` that is null, so a project that isn't a fork never grows an upstream section: `upstream_error` is then only in the answer |
+| `upstream-show P <iid> <maxAge> <force> [upstream]` | `{repo, pr: UpstreamRequest | null, comments: [UpstreamComment], at, error}`: one of my upstream requests' conversation. Fails for a project that isn't a fork. `upstream`, here and on the three writes below: the upstream's name the caller is looking at; when the fork's upstream is no longer that one, the command refuses rather than act on the same number elsewhere |
+| `upstream-comment P <iid> <text> [upstream]` | the same answer plus `written` (below), after posting `<text>` as a comment on the upstream request |
+| `upstream-state P <iid> open\|close [upstream]` | the same answer plus `written`, after closing or reopening the upstream request |
+| `upstream-ready P <iid> 0\|1 [upstream]` | the same answer plus `written`, after marking the upstream request ready (1) or a draft (0) |
 | `merge P <iid> <sha>` | `{ok, text}` |
 | `order P <maxAge> <force> [pattern]` | `{requests: {iid: Order}, targets: [{ref, folder, files}], at, error}`: for the open requests (the cached list); `targets`: the file names on each target branch in every folder where an open request has a path matching `pattern` |
 | `merged P <maxAge> <force>` | `{merged: [Merged], at, error}`: merged in the last 7 days, newest first |
@@ -168,7 +168,26 @@ const out = await this.forge(["pipelines", provider, host, repo, maxAge, force ?
 | `version` | `{version, shapes}` |
 
 Writes (`merge`, `pipeline-act`, `runner-act`, `update`, `comment`, triage ones) answer `{error}` instead
-when they fail; nothing is cached for them. Writes drop the cached answers they change: `merge` drops requests, merged, order, CI and velocity;
+when they fail; nothing is cached for them. A write that answers with a re-read (the `upstream-*` writes)
+also says what is known in `written`: `true` — it was written, and an `error` beside it means the re-read
+failed, not the write; `false` — nothing was sent, so trying again is safe; no `written` — not known: look
+before trying again.
+
+The three `upstream-*` writes only act on a request opened by the account the CLI is logged in as at that
+moment (looked up during the write, never a cached login; compared ignoring case). This guards these three
+commands; it is not an access boundary — a caller can still run the ordinary commands with the parent as
+`P`, where the forge's own permissions decide. Their outcomes:
+
+- `{…, written: true}` — the request is in the asked state (a ready/draft toggle that was already there
+  writes nothing and answers this too). `error` beside it means only the re-read failed, with `pr: null,
+  comments: []`.
+- `{error, written: false}` — nothing was sent: refused, not found, bad input, the upstream moved, the CLI
+  is missing, the host is in backoff, or a GitLab draft whose marker isn't one we know.
+- `{error}` — the write was sent, or may have been, and whether it landed isn't known: the call failed, or
+  the forge answered with something other than what was written.
+
+One stated assumption: for ready/draft, "the call returned" is taken to mean "it landed" (GitLab by project
+id, GitHub by node id: neither can be redirected). Comment and close/reopen check the answer. Writes drop the cached answers they change: `merge` drops requests, merged, order, CI and velocity;
 `merge` doesn't drop `deployments` (a merge changes no deployment, and `live` follows `merged`);
 `pipeline-act` drops CI and runners' jobs; `runner-act` marks runners stale (keeping the list, with the new `paused`); `update` drops milestones (`milestone-issues`
 too) and velocity; `comment` drops the issue's `issue-notes`. Whatever drops `milestone-items`
@@ -242,8 +261,11 @@ Request    {iid, title, url, draft, auto_merge, conflicts, source, target, sha, 
 Upstream   {repo: "owner/name" | null, requests: [Request]}
            repo: the project this one forks from; null when it isn't a fork. requests: the
            open ones the logged-in user sent there, in Request shape (their `fork` is true:
-           the branch is in our fork, not upstream). Read-only: the panel lists them and
-           offers no merge/rebase buttons, which the upstream would refuse
+           the branch is in our fork, not upstream). The panel lists them and opens each
+           one's conversation (`upstream-show`), where its author may comment, close/reopen
+           and toggle draft; merge and rebase aren't offered. GitLab `draft` comes from the
+           API's field, the title prefix as fallback. At most the 50 most recently updated
+           are listed
 UpstreamRequest {iid, title, url, state, draft, body, author, target, source,
                  created_ms, updated_ms}
            state: GitHub "open"/"closed", GitLab "opened"/"closed"/"merged"
