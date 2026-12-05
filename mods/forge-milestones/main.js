@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, readTextFile, appHome, props, theme } from "herdr";
-import { forgeClient, projectOf, localDay, daysUntil, dateLabel } from "./lib.js";
+import { forgeClient, projectOf, localDay, daysUntil, dateLabel, openLink } from "./lib.js";
 import { Chrome, note, staleError } from "./ui.js";
 
 // Active milestones for one project, with issue progress. Click a milestone to expand its
@@ -142,7 +142,7 @@ export default class Milestones extends View {
         return h_flex().id(`wi-${i.id}`).px(6).py(3).gap(6).items_center().rounded(4).cursor_pointer()
           .text_size(12).text_color(done ? t.dim : t.foreground)
           .hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(i.url); })
+          .on_click((_e, cx) => { cx.stop_propagation(); openLink(cx, i.url); })
           .child(div().w(10).flex_none().text_size(10).text_color(done ? t.ansi2 : t.accent).child(done ? "✓" : "●"))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(`#${i.iid}`))
           .child(div().flex_1().min_w(0).truncate().child(i.title))
@@ -160,7 +160,7 @@ export default class Milestones extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(13).child(m.title))
         .child(div().id(`ms-open-${m.id}`).flex_none().px(4).rounded(3).text_size(11).text_color(t.dim)
           .hover((s) => s.bg(t.raised).text_color(t.foreground))
-          .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(m.url); })
+          .on_click((_e, cx) => { cx.stop_propagation(); openLink(cx, m.url); })
           .child("↗"))
         .when(Boolean(d), (e) => e.child((d.late
           ? div().flex_none().px(5).rounded(4).bg(t.ansi1 + "26").text_size(10.5).text_color(t.ansi1).child(d.text)

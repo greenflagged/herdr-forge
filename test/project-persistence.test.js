@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import * as logic from "../mods/forge-window/window.js";
-import { parseRemote, providerForHost, runScript } from "../shared/lib.js";
+import { parseRemote, providerForHost, runScript, focusKey, focusTracker, focusStep, focusLook } from "../shared/lib.js";
 
 // Run the real launcher and project-picker handlers, replacing only Herdr's APIs.
 const source = readFileSync(new URL("../mods/forge-window/main.js", import.meta.url), "utf8")
@@ -15,7 +15,7 @@ function harness(saved, noRepo = false, spaces = [{ id: "a", folder: A.folder, m
   const state = new Map([["layout", "main"], ["forge-window.state", saved ?? {}]]);
   const files = new Map(), tasks = [], calls = [], notices = [], timers = [], controls = { failWrites: false };
   const focus = { space: "a", tab: "ta", cwd: A.folder };
-  const platform = { ...logic, parseRemote, providerForHost, runScript, View: class {},
+  const platform = { ...logic, parseRemote, providerForHost, runScript, focusKey, focusTracker, focusStep, focusLook, View: class {},
     shared: (k) => state.get(k), setShared: (k, v) => state.set(k, v),
     props: () => ({ overlay: "launcher" }), appHome: () => "/app",
     focused: () => focus,
@@ -25,7 +25,8 @@ function harness(saved, noRepo = false, spaces = [{ id: "a", folder: A.folder, m
     exec: async (_bin, _args, opts) => {
       calls.push(opts);
       const project = opts.cwd === B.folder ? B : A;
-      return { code: 0, stdout: noRepo ? "" : `top\t${project.folder}\nurl\tgit@github.com:${project.repo}.git\n` };
+      const top = opts.cwd?.startsWith("/wt/") ? opts.cwd : project.folder; // /wt/*: a worktree of A
+      return { code: 0, stdout: noRepo ? "" : `top\t${top}\nurl\tgit@github.com:${project.repo}.git\n` };
     },
     run: (cmd, args) => { if (cmd === "layout.switch") state.set("layout", args.name); },
     closeOverlay() {}, notify: (n) => notices.push(n),
@@ -73,6 +74,45 @@ test("the bar follows the focus to another repo, and does nothing while it stays
   const after = h.calls.length;
   await tick(); // the same focus again: nothing to resolve, nothing to show
   assert.equal(h.calls.length, after, "nothing is looked up again while the focus stays");
+});
+
+test("the bar stays on the first checkout when the focus moves to another checkout of the same repo", async () => {
+  const h = harness({ project: A }, false, [{ id: "a", folder: A.folder, machine: null }]);
+  await h.launch();
+  const bar = new h.Forge();
+  bar.initBar(h.cx);
+  await h.flush();
+  const tick = async () => { h.timers.forEach((fn) => fn(h.cx)); await h.flush(); };
+  await tick();
+  const layout = h.files.get("/app/layouts/forge.json");
+  const looks = h.calls.length;
+  h.focus.cwd = "/wt/a-fix"; // a linked worktree of A
+  await tick();
+  assert.ok(h.calls.length > looks, "it resolved the worktree's folder");
+  assert.deepEqual(h.state.get("forge-window.state").project, A, "still the first checkout");
+  assert.equal(h.files.get("/app/layouts/forge.json"), layout, "the layout was not rewritten");
+});
+
+test("the bar remembers a place it resolved: moving back to it shows its repo with no lookup", async () => {
+  const h = harness({ project: A }, false, [{ id: "a", folder: A.folder, machine: null },
+    { id: "b", folder: B.folder, machine: B.on }]);
+  await h.launch();
+  const bar = new h.Forge();
+  bar.initBar(h.cx);
+  await h.flush();
+  const tick = async () => { h.timers.forEach((fn) => fn(h.cx)); await h.flush(); };
+  await tick();
+  h.focus.space = "b"; h.focus.cwd = B.folder;
+  await tick();
+  assert.deepEqual(h.state.get("forge-window.state").project, B);
+  h.focus.space = "a"; h.focus.cwd = "/src/a/lib"; // into A: looked up once, then shown
+  await tick();
+  assert.deepEqual(h.state.get("forge-window.state").project, A);
+  h.focus.space = "b"; h.focus.cwd = B.folder;
+  const looks = h.calls.length;
+  await tick();
+  assert.deepEqual(h.state.get("forge-window.state").project, B, "back to B");
+  assert.equal(h.calls.length, looks, "B's folder was remembered: no lookup");
 });
 
 test("choosing another project survives toggling Back and a serialized restart", async () => {

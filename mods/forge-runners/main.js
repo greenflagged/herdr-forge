@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, readTextFile, appHome, props, theme, window, notify } from "herdr";
-import { forgeClient, projectOf, agoAt, clock, stamp } from "./lib.js";
+import { forgeClient, projectOf, agoAt, clock, stamp, openLink } from "./lib.js";
 import { Chrome, button, note, pill, staleError } from "./ui.js";
 import { pollEvery, arrange } from "./runners.js";
 
@@ -114,7 +114,7 @@ export default class Runners extends View {
       .hover((s) => s.bg(t.hover))
       .tooltip(`${j.group ?? ""} · ${j.name} · ${terms.ciRun} #${j.pipeline ?? "?"}`
         + (since == null ? "" : `\n${j.status === "running" ? "Started" : "Queued"} ${stamp(since)}`))
-      .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(j.url); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openLink(cx, j.url); })
       .child(div().flex_none().text_color(t.foreground).child(j.ref ?? ""))
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(j.name))
       .when(Boolean(extra), (e) => e.child(extra))
@@ -143,7 +143,7 @@ export default class Runners extends View {
         cx.notify();
       })
       .tooltip(tip)
-      .on_click((_e, cx) => cx.open_url(r.url))
+      .on_click((_e, cx) => openLink(cx, r.url))
       .child(h_flex().gap(7).items_center()
         .child(mark)
         .child(div().flex_1().min_w(0).truncate().text_size(13).child(r.name ?? `#${r.id}`))

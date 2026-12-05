@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, readTextFile, appHome, props, theme, window, notify } from "herdr";
-import { forgeClient, projectOf, ago, agoAt, clock } from "./lib.js";
+import { forgeClient, projectOf, ago, agoAt, clock, openLink } from "./lib.js";
 import { Chrome, button, note, staleError } from "./ui.js";
 import { LIVE, pollEvery, groupJobs, jobsStale } from "./ci.js";
 
@@ -172,7 +172,7 @@ export default class CI extends View {
         ...jobs.map((j) =>
           h_flex().id(`job-${j.id}`).h(20).px(4).gap(6).items_center().rounded(4).text_size(11.5).cursor_pointer()
             .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(j.url); })
+            .on_click((_e, cx) => { cx.stop_propagation(); openLink(cx, j.url); })
             .child(div().w(12).flex_none().text_color(this.color(t, j.status)).child(ICON[j.status] ?? "·"))
             .child(div().flex_1().min_w(0).truncate().child(j.name))
             .when(j.allow_failure && j.status === "failed", (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi3).child("allowed")))
@@ -220,7 +220,7 @@ export default class CI extends View {
               .child(div().id(`open-${p.id}`).flex_none().w(20).h(20).rounded(4).flex().items_center().justify_center()
                 .text_size(12).text_color(t.muted).hover((s) => s.bg(t.raised).text_color(t.foreground))
                 .tooltip("Open in the browser")
-                .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(p.url); })
+                .on_click((_e, cx) => { cx.stop_propagation(); openLink(cx, p.url); })
                 .child("↗")))
             .when(!hovered && !acting, (e) => e.child(div().id(`age-${p.id}`).flex_none().text_size(10).text_color(t.dim)
               .tooltip(`Updated ${agoAt(p.updated_ms, now)}`).child(ago(p.updated_ms, now)))))

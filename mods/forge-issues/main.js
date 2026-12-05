@@ -6,7 +6,7 @@ import {
 import {
   exec, props, theme, run, spaces, knownAgents, shared, setShared, appHome, window, readTextFile, openOverlay, notify,
 } from "herdr";
-import { forgeClient, projectOf, issueItem, actionList, matches, runAction, describe, actionLabel, ago, stamp } from "./lib.js";
+import { forgeClient, projectOf, issueItem, actionList, matches, runAction, describe, actionLabel, ago, stamp, openLink } from "./lib.js";
 import { Chrome, button, chip, note, staleError, dropdown } from "./ui.js";
 import {
   STATES, PEOPLE, DEFAULT_SEP, sorts, nextSort, splitLabels, scopedChange, labelToggle, scopeValues, metaScopes,
@@ -662,7 +662,7 @@ export default class Issues extends View {
     if (key === "/" || e.key_char === "/") { this.input.focus(); return handled(); }
     if (key === "enter") {
       const url = this.detail?.issue?.iid === this.selected ? this.detail.issue.url : null;
-      if (url) cx.open_url(url);
+      openLink(cx, url);
       return handled();
     }
   }
@@ -893,7 +893,7 @@ export default class Issues extends View {
     return v_flex().id("issue-detail").size_full().min_h(0).overflow_y_scrollbar().p(14).gap(6)
       .child(h_flex().gap(8).items_start()
         .child(div().flex_1().min_w(0).text_size(15).font_semibold().child(i.title))
-        .child(button(t, "open-issue", "↗", (cx) => cx.open_url(i.url), { tooltip: `Open in ${terms.name}` })))
+        .child(button(t, "open-issue", "↗", (cx) => openLink(cx, i.url), { tooltip: `Open in ${terms.name}` })))
       .child(h_flex().gap(8).text_size(11).text_color(t.muted).flex_wrap()
         .child(div().text_color(i.state === "opened" ? t.ansi2 : t.ansi5).child(i.state === "opened" ? "Open" : "Closed"))
         .child(div().child(`#${i.iid}`))
@@ -957,7 +957,7 @@ export default class Issues extends View {
           const agentsOn = requestAgents[m.url] ?? [];
           return h_flex().id(`req-${m.iid}`).gap(6).items_center().px(6).py(3).rounded(5).cursor_pointer().text_size(12)
             .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => cx.open_url(m.url))
+            .on_click((_e, cx) => openLink(cx, m.url))
             .child(div().flex_none().text_color(color).child(`${terms.reqPrefix}${m.iid}`))
             .child(div().flex_1().min_w(0).truncate().child(m.title))
             .children(agentsOn.map((a) => chip(t, a.name ?? a.address, t.working)))
