@@ -1549,6 +1549,23 @@ class Forge(unittest.TestCase):
         self.assertRegex(first, r"\(cached \d{4}-\d\d-\d\dT\d\d:\d\d-0[78]:00\)$")
 
 
+class WindowsPath(unittest.TestCase):
+    """The registry Path values, joined the way _windows_path() does."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("forge_path", SCRIPT)
+        cls.f = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.f)
+
+    def test_windows_path_values_join_without_empty_entries(self):
+        j = self.f._join_path
+        self.assertEqual(j(r"C:\Windows;C:\Git\cmd;", r"C:\Users\a\bin"), r"C:\Windows;C:\Git\cmd;C:\Users\a\bin")
+        self.assertEqual(j(";a;;b;", "", ";"), "a;b")
+        self.assertEqual(j("", ""), "")
+
+
 class Times(unittest.TestCase):
     """Day buckets in the viewer's zone, and due dates, called directly."""
 

@@ -4,7 +4,7 @@
 // dropdown styles. Copied into every mod like lib.js: edit shared/ui.js, run `npm run sync`.
 
 import { div } from "gpui-kit";
-import { h_flex, v_flex, Popover } from "gpui-base";
+import { h_flex, v_flex, Popover, Scrollbar } from "gpui-base";
 import { closeOverlay, layout, openOverlay, panes, props, run, setShared, shared, spaces } from "herdr";
 import { HEADER_PX, ago, agoAt, collapseMode, expandedSize, findBlocks, isCollapsed, isShown } from "./lib.js";
 
@@ -203,6 +203,16 @@ export function staleError(t, text, { inset = 12 } = {}) {
   return div().px(inset).py(4).text_size(11).text_color(t.ansi1).truncate().tooltip(text).child(text);
 }
 
+// A scroll area capped with max_h, and its scrollbar. `area` carries .id(id), .max_h(n) and
+// .overflow_y_scroll(). Not .overflow_y_scrollbar(): on herdr-app 0.1.20 an area with max_h and
+// that call reports its content no taller than itself, so it clips and never scrolls (a fixed
+// h(n) or a flex_1().min_h(0) area still does). The bar is matched to the area by id, and sits
+// in a strip at the right edge so it can't cover a row's click.
+export function capScroll(id, area) {
+  return div().relative().child(area)
+    .child(Scrollbar.vertical(id).absolute().top_0().bottom_0().right_0().w(12));
+}
+
 // A single-choice dropdown: the current value (with its color dot) and a list on click.
 // options: [[value, label, color?]]. state: an object the view keeps ({ open: id | null }).
 export function dropdown(t, id, options, current, onPick, state) {
@@ -214,7 +224,7 @@ export function dropdown(t, id, options, current, onPick, state) {
     .when(Boolean(cur[2]), (e) => e.child(dot(cur[2])))
     .child(div().max_w(220).truncate().text_color(current == null ? t.muted : t.foreground).child(cur[1]))
     .child(div().text_size(9).text_color(t.dim).child("▾"));
-  const list = v_flex().id(`${id}-list`).min_w(160).max_h(320).overflow_y_scrollbar().p(4).gap(1).rounded(6)
+  const list = v_flex().id(`${id}-list`).min_w(160).max_h(320).overflow_y_scroll().p(4).gap(1).rounded(6)
     .bg(t.popover).border_1().border_color(t.border).shadow_md()
     .children(options.map(([value, label, color]) => h_flex().id(`${id}-${label}`).gap(6).items_center()
       .px(8).py(3).rounded(4).text_size(11.5).cursor_pointer()
@@ -230,5 +240,5 @@ export function dropdown(t, id, options, current, onPick, state) {
       .when(value === current, (e) => e.child(div().text_size(10).text_color(t.dim).child("✓")))));
   return Popover.new(id).open(open)
     .on_open_change((o, cx) => { state.open = o ? id : state.open === id ? null : state.open; cx.notify(); })
-    .trigger(trigger).content(list);
+    .trigger(trigger).content(capScroll(`${id}-list`, list));
 }

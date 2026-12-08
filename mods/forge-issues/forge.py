@@ -17,7 +17,7 @@
 # agents may rely on. Every mod folder carries a copy of this file stamped with its
 # version; edit shared/forge.py and run `npm run sync`.
 
-VERSION = "0.1.6+fbe99676c0d6"
+VERSION = "0.1.6+a87508fd71a9"
 
 import bisect, json, os, random, re, sqlite3, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -47,9 +47,14 @@ def _windows_path():
                 return winreg.ExpandEnvironmentStrings(winreg.QueryValueEx(k, "Path")[0])
         except OSError:
             return ""
-    return os.pathsep.join(p for p in (
+    return _join_path(
         read(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
-        read(winreg.HKEY_CURRENT_USER, "Environment")) if p)
+        read(winreg.HKEY_CURRENT_USER, "Environment"))
+
+def _join_path(*values):
+    # Joins Windows Path values entry by entry. A value ending in ";" (or holding ";;") leaves
+    # an empty entry, which Windows reads as the current folder. Empty entries are dropped.
+    return ";".join(e for v in values for e in v.split(";") if e)
 
 PATH = os.pathsep.join(d for d in [
     os.environ.get("HERDR_FORGE_BIN"),  # tests put a fake glab here
