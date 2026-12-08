@@ -41,8 +41,10 @@ the person detached from its block shows ↙ Dock it back instead.
 { "repo": "group/project", "on": "my-mac", "provider": "gitlab", "host": "gitlab.com" }
 ```
 
-- `repo`: the project path on the forge. Required except for `forge-velocity`, which
-  follows the focused terminal.
+- `repo`: the project path on the forge. Required, except for two mods that follow the
+  focused terminal when it is missing: `forge-velocity` always does, and `forge-requests`
+  does without it. `forge-requests` takes both its repo and the checkout its actions run
+  in from that terminal.
 - `on`: the Herdr machine where `glab`/`gh` is logged in and `forge.py` runs. Omitted or
   null: this computer.
 - `provider`: `gitlab` (default) or `github`. Inferred from `host` when missing. `projectOf` gives `provider: null` for a host
@@ -463,7 +465,9 @@ mixes PRs into issues). Mods must cope with the nulls:
   fails safe (true) when it can't tell.
 - `requestItem(request, project)`, `issueItem(issue, project, sep)`: the fields actions see.
 - `ago(ms)` ("now", "3m", "2h", "5d": write "3m ago" yourself, and "now" alone),
-  `clock(seconds)`, `span(ms)`, `num(x, digits)`, `openUrl(exec, url)`.
+  `clock(seconds)`, `span(ms)`, `num(x, digits)`. `openUrl(exec, url)` is still exported for
+  now, but it will be removed. Mods open links with `openLink(cx, url)`, which hands only
+  absolute `http`/`https` URLs to `cx.open_url`; do not use `openUrl` in new code.
 - Times in the viewer's zone. Herdr's engine has no `Intl` (and `toLocaleString` ignores
   its options), but local `Date` getters follow the OS zone with DST, so zones are named
   from the offset: `zoneLabel(ms)` ("UTC−7", "UTC+5:30", "UTC"), `localTime(ms, now)`
@@ -476,6 +480,9 @@ mixes PRs into issues). Mods must cope with the nulls:
   (`shop` or `acme-shop` for `acme/shop`).
 - Actions: `fill`, `matches`, `actionList`, `describe`, `runAction`, `WORKTREE`. See
   actions.md.
+- `placeKey`, `focusKey`, `sameRepo`, `focusTracker`, `focusStep`, `focusResolved`,
+  `focusLook`, `focusForget`, `FOCUS_MEMO`: the follow-focus bookkeeping of `forge-requests`
+  and `forge-window`. Internal: they may change without notice.
 
 ## Shared state
 
@@ -665,5 +672,7 @@ script (see actions.md).
   filtering and bucketing happen in `forge.py`; renders only draw.
 - Poll only while shown (`isShown`), and gently: 60 s by default, faster only while
   something is running and the window is focused (`window().active`).
-- Colors from `theme()`; links through `openUrl`.
+- Colors from `theme()`. Open links with `openLink(cx, url)` from lib.js, never with
+  `cx.open_url` directly. It opens only absolute `http`/`https` URLs and drops anything
+  else, so the mods don't rely on Herdr to filter schemes.
 - `herdr-app check mods/<name>` must pass.

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  actionList, checkoutOf, collapseMode, expandedSize, findBlocks, isCollapsed, ago, clock, fill, forgeClient, isShown, issueItem, matches, packScript, openUrl, parseRemote, projectOf, providerForHost, PS_MARK, psQuote, requestItem, runAction, runScript, span, versionOf, WORKTREE,
+  actionList, checkoutOf, collapseMode, expandedSize, findBlocks, isCollapsed, ago, clock, fill, forgeClient, isShown, issueItem, matches, openLink, packScript, openUrl, parseRemote, projectOf, providerForHost, PS_MARK, psQuote, requestItem, runAction, runScript, span, versionOf, WORKTREE,
 } from "../shared/lib.js";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hasGit } from "./fixtures.js";
@@ -555,4 +555,22 @@ test("runScript: another machine without sh falls back to PowerShell, a snippet'
   missing = false;
   await assert.rejects(() => runScript(h, s, { on: "m" }), /away/);
   assert.deepEqual(calls.map((c) => c.bin), ["sh"], "a failing snippet is not retried in another shell");
+});
+
+test("openLink hands only absolute http(s) URLs to cx.open_url", () => {
+  const opened = [];
+  const cx = { open_url: (u) => opened.push(u) };
+  for (const u of ["https://gitlab.com/g/p/-/merge_requests/1", "http://ci.example/job/2",
+    undefined, null, "", "javascript:alert(1)", "file:///etc/passwd", "vscode://x", " https://lead.space", "//host/path"]) openLink(cx, u);
+  assert.deepEqual(opened, ["https://gitlab.com/g/p/-/merge_requests/1", "http://ci.example/job/2"]);
+});
+
+test("no mod calls cx.open_url except through openLink", () => {
+  const mods = new URL("../mods/", import.meta.url);
+  for (const mod of readdirSync(mods).filter((m) => m.startsWith("forge-"))) {
+    for (const f of readdirSync(new URL(`${mod}/`, mods)).filter((f) => f.endsWith(".js") && f !== "lib.js")) {
+      const text = readFileSync(new URL(`${mod}/${f}`, mods), "utf8");
+      assert.doesNotMatch(text, /\.open_url\(/, `${mod}/${f}`);
+    }
+  }
 });

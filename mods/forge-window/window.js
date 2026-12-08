@@ -1,6 +1,8 @@
 // The Forge layout and its settings, kept free of Herdr imports so they're tested
 // under plain Node.
 
+import { sameRepo } from "./lib.js";
+
 // The panels, in order, with where they go.
 export const PANELS = [
   { name: "requests", mod: "forge-requests", label: "MRs", side: "left" },
@@ -141,6 +143,13 @@ export function projectFrom(fields, remote, on, providerForHost, forges) {
 
 // Whether a value is a project Forge can open (projectFrom's, not its { none } or null).
 export const usableProject = (p) => Boolean(p && typeof p === "object" && !p.none && p.provider && p.host && p.repo);
+
+// What the bar does with the project the focus landed on. "stay": it isn't one Forge can
+// open, or it is the repo already shown, in whichever checkout (the layout keeps the first
+// checkout of a repo; a panel that follows the focus itself, such as Velocity with no
+// folder or a Requests panel with no repo, still switches). "show": another repo.
+export const barLanding = (project, current) =>
+  (!usableProject(project) || sameRepo(project, current) ? "stay" : "show");
 
 // What `git` says about a folder: RESOLVE, RESOLVE_PS and parseFields live in lib.js now,
 // so a panel that follows the focused terminal (forge-requests) can use them too. They're

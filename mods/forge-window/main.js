@@ -3,9 +3,9 @@ import { h_flex, v_flex, Popover } from "gpui-base";
 import {
   exec, readTextFile, writeTextFile, appHome, props, theme, focused, spaces, panes, shared, setShared, run, closeOverlay, notify, window,
 } from "herdr";
-import { parseRemote, providerForHost, runScript } from "./lib.js";
+import { parseRemote, providerForHost, runScript, focusKey, focusTracker, focusStep, focusLook } from "./lib.js";
 import { PANELS, RESOLVE, RESOLVE_PS, parseConfig, parseFields, forgeLayout, keptBlocks, otherProjects, projectFrom, withConfig, withTimeout,
-  rememberedProject, panelSelectionKey, selectedPanels, togglePanel, panelLabel, usableProject } from "./window.js";
+  rememberedProject, panelSelectionKey, selectedPanels, togglePanel, panelLabel, usableProject, barLanding } from "./window.js";
 import { button, capScroll, pill } from "./ui.js";
 
 // Forge: ctrl-shift-f (keys.json: "mod.open:forge-window") turns the whole Herdr window into
@@ -147,27 +147,31 @@ export default class Forge extends View {
     // The current focus is recorded without acting on it: the first tick isn't a change
     // of focus (starting the bar must not swap the remembered project for whatever
     // happens to be focused now, or undo an "Other project" pick).
-    this.focusKey = (() => { const w = focusedFolder(); return w ? `${w.on ?? ""}\t${w.cwd}` : ""; })();
-    this.focusToken = 0;
+    this.focus = focusTracker(focusKey(focusedFolder()));
     cx.timer.every(2000, (cx) => { if (this.configReady) this.followFocus(cx); });
   }
 
+  // The window ignores another checkout of the repo it already shows (a linked worktree, another clone).
+  // Following it would rewrite the layout, and that reloads every panel on each move between worktrees.
+  // So the window's layout keeps the first checkout. Panels that follow the focus themselves still switch:
+  // a Requests panel without a repo, and Velocity when the project has no folder.
+  // A place seen in the last 5 minutes (FOCUS_MEMO) is not looked up again when the focus moves back to it.
   followFocus(cx) {
     const where = focusedFolder();
-    const key = where ? `${where.on ?? ""}\t${where.cwd}` : "";
-    if (key === this.focusKey) return; // the focus hasn't moved: nothing to do
-    this.focusKey = key;
-    if (!where) return;
-    const token = ++this.focusToken;
+    const step = focusStep(this.focus, where); // no claim on "nowhere": a look already running still lands
+    if (step.do === "none" || step.do === "nowhere") return;
     cx.spawn(async (cx) => {
-      let project;
-      try { project = await resolve(where, this.config); }
-      catch { this.focusKey = null; return; } // this look failed: try again on the next tick
-      if (token !== this.focusToken) return; // the focus moved on while resolving
-      if (!usableProject(project)) return;
-      const cur = state().project;
-      if (usableProject(cur) && cur.provider === project.provider && cur.host === project.host
-        && cur.repo === project.repo && (cur.on ?? null) === (project.on ?? null)) return; // same repo
+      let project = step.found ?? null;
+      if (step.do === "resolve") {
+        // focusLook drops a late answer, and a failed one (the next tick looks again).
+        const got = await focusLook(this.focus, step, async () => {
+          const found = await resolve(where, this.config);
+          return usableProject(found) ? found : null; // so a { none } is never remembered
+        });
+        if (!got) return;
+        project = got.found;
+      }
+      if (barLanding(project, state().project) === "stay") return;
       await show(project, this.config);
       cx.notify();
     });

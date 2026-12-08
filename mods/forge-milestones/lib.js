@@ -85,13 +85,77 @@ if ($gd -eq $cd) { "linked\t0" } else { "linked\t1" }`;
 // RESOLVE's output as fields ({} for no output).
 export const parseFields = (stdout) => Object.fromEntries(String(stdout ?? "").split("\n").filter(Boolean).map((l) => l.split("\t")));
 
+// ---- following the focused terminal (forge-requests, forge-window) ----
+
+// A folder on a machine, as a key (agents.js keys its places the same way).
+export const placeKey = (machine, cwd) => JSON.stringify([machine, cwd]);
+// The key of a focused place ({ on, cwd } | null): "" for none.
+export const focusKey = (where) => (where ? placeKey(where.on ?? null, where.cwd) : "");
+// The same project on the same machine (the checkout's folder doesn't count).
+export const sameRepo = (a, b) => Boolean(a && b && a.provider === b.provider && a.host === b.host
+  && a.repo === b.repo && (a.on ?? null) === (b.on ?? null));
+
+// How long a remembered project is reused when the focus moves to its place (ms). The age
+// is checked only on a move: while the focus stays on one place nothing is looked up again,
+// however old the memo, until the focus moves or focusForget runs.
+export const FOCUS_MEMO = 5 * 60 * 1000;
+// Tracks which place the view last saw focused. first: the key to start from.
+// The Forge bar passes the current place's key, so its first tick is not a move.
+// A view that passes nothing acts on its first tick, even when nothing is focused.
+export function focusTracker(first = null) { return { key: first, token: 0, seen: new Map() }; }
+
+// One tick. where: the focused place or null. Answers what the view does now:
+//   { do: "none" }                  the focus hasn't moved
+//   { do: "nowhere" }               focus moved to no terminal; with claimOnNone, any lookup still running is dropped
+//   { do: "land", found }           a place whose project is remembered: no lookup
+//   { do: "resolve", token, key }   look it up, then give the answer to focusResolved
+export function focusStep(tr, where, { claimOnNone = false, now = Date.now() } = {}) {
+  const key = focusKey(where);
+  if (key === tr.key) return { do: "none" };
+  tr.key = key;
+  if (!where) { if (claimOnNone) tr.token++; return { do: "nowhere" }; }
+  const token = ++tr.token;
+  const e = tr.seen.get(key);
+  if (e && now - e.at < FOCUS_MEMO) return { do: "land", found: e.found };
+  return { do: "resolve", token, key };
+}
+
+// The end of a lookup. found: the project, or null for none; failed: the lookup threw.
+// Answers null (drop it) when the focus moved on or the lookup failed; after a failure the next tick looks again.
+// Otherwise answers { found }.
+// Only a project is remembered, under the place and under its checkout's top folder.
+// "No project" is never remembered, so a folder that becomes a repo is seen on the next move to it.
+export function focusResolved(tr, token, key, found, { failed = false, now = Date.now() } = {}) {
+  if (token !== tr.token) return null;
+  if (failed) { tr.key = null; return null; }
+  if (found) {
+    if (tr.seen.size >= 64) tr.seen.clear();
+    tr.seen.set(key, { found, at: now });
+    if (found.folder) tr.seen.set(placeKey(found.on ?? null, found.folder), { found, at: now });
+  }
+  return { found: found ?? null };
+}
+
+// Runs a lookup claimed by focusStep ({ do: "resolve" }) and ends it: lookup() resolves to
+// the project or null, and a throw counts as failed. Answers what focusResolved answers.
+export async function focusLook(tr, step, lookup, { now } = {}) {
+  let found = null, failed = false;
+  try { found = await lookup(); } catch { failed = true; }
+  return focusResolved(tr, step.token, step.key, found, { failed, now });
+}
+
+// Forgets every remembered place, so the next tick looks up the focused place again.
+// A lookup still running is dropped too (the token moves on). Otherwise its late answer,
+// requested before the forget, would be remembered again.
+export function focusForget(tr) { tr.seen.clear(); tr.key = null; tr.token++; }
+
 // ---- running forge.py ----
 
 // macOS, Linux and Windows: the script goes over as one argument, packed (packScript).
 // `python` last: on a machine with python2 there (and no python3 on exec's PATH) it
 // answers "Unknown option: -I" with exit 2 — not one of the skip codes — and would be
-// cached as that machine's python. The absolute paths follow; `python` is only for a
-// Windows where a python.org install names it that and nothing else.
+// cached as that machine's python. The absolute paths come before it; `python` is only
+// for a Windows where a python.org install names it that and nothing else.
 const PYTHONS = ["python3", "/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "python"];
 // The same folder forge.py uses: $HERDR_FORGE_HOME, else $XDG_DATA_HOME/herdr-forge.
 const DIR = `d=os.environ.get("HERDR_FORGE_HOME") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),"herdr-forge")`;
@@ -389,6 +453,14 @@ export function tzArg(now = Date.now(), days = 30) {
   return offs.join(",");
 }
 
+// An absolute http(s) URL: the only kind of link the mods open.
+export const isWebUrl = (url) => /^https?:\/\//.test(String(url ?? ""));
+
+// Opens a link through Herdr (cx.open_url), but only an absolute http(s) URL. Anything else
+// (empty, javascript:, file:, a custom scheme) is dropped: links come from the forge, and some
+// are set by third parties, such as a commit status's target URL or a pipeline's link.
+export function openLink(cx, url) { if (isWebUrl(url)) cx.open_url(url); }
+
 // A PowerShell single-quoted string literal. PowerShell also treats the four curly single
 // quotes (U+2018 to U+201B) as delimiters, so each of them and the ASCII ' is doubled,
 // as itself. A branch name or URL can carry any of the five.
@@ -400,7 +472,7 @@ export function psQuote(s) {
 // instead (it hands the URL to the system opener itself); this stays for callers without a
 // context, where PowerShell 7 or powershell.exe is the Windows fallback.
 export function openUrl(exec, url) {
-  if (!/^https?:\/\//.test(url ?? "")) return;
+  if (!isWebUrl(url)) return;
   // Windows has neither xdg-open nor open: PowerShell opens the default browser there.
   const viaPs = () => withPowerShell((bin) => exec(bin, ["-NoProfile", "-NonInteractive", "-Command",
     PS_START + "Start-Process -FilePath " + psQuote(url)])).catch(() => {});
