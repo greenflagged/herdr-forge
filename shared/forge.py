@@ -74,6 +74,7 @@ CACHE_DAYS = 7                  # cached answers nobody asked for in a week are 
 MERGED_DAYS = 7                 # how far back `merged` looks
 MILESTONE_PAGES = 5             # pages of 100 issues `milestone-issues` walks, most recently updated first
 REQUEST_TEXT_MAX = 4000        # characters of a request's description kept in `requests` / `merged`
+CUT_LINE = "[… description cut …]"   # the line that stands for the middle of a cut description
 PEEK_MAX_AGE = 3600             # seconds a cached `requests` / `merged` answer may be joined into another,
                                 # and a complete `milestone-issues` answer kept over a partial one
 # `deployments`. A project still deploys while its environment's newest deployment (any status)
@@ -169,12 +170,24 @@ def plain_text(s):
 
 
 def described(s):
-    """A request's description for its row: cleaned like an issue's (plain_text), and cut to
-    REQUEST_TEXT_MAX characters so one long description can't swell the answer.
-    `description_cut` says it was cut. Still untrusted: anyone who can open a request wrote it."""
+    """A request's description for its row: cleaned like an issue's (plain_text), and at most
+    REQUEST_TEXT_MAX characters so one long description can't swell the answer. A longer one
+    keeps both ends, since machine lines (`Bead: <id>`, `Closes #N`) usually sit at the end:
+    about three quarters of the room from the start, the rest from the end, with CUT_LINE on
+    its own line between them. The end part starts at a line start when one falls in it, so a
+    machine line there comes back whole. `description_cut` says it was cut. Still untrusted:
+    anyone who can open a request wrote it."""
     text = plain_text(s) or ""
-    cut = len(text) > REQUEST_TEXT_MAX
-    return {"description": text[:REQUEST_TEXT_MAX] if cut else text, "description_cut": cut}
+    if len(text) <= REQUEST_TEXT_MAX:
+        return {"description": text, "description_cut": False}
+    room = REQUEST_TEXT_MAX - len(CUT_LINE) - 2           # the two newlines around CUT_LINE
+    tail = text[-(room // 4):]
+    if text[-len(tail) - 1] != "\n":
+        nl = tail.find("\n")
+        if 0 <= nl < len(tail) - 1:
+            tail = tail[nl + 1:]
+    head = text[:room - len(tail)]
+    return {"description": f"{head}\n{CUT_LINE}\n{tail}", "description_cut": True}
 
 
 def issue_in_branch(iid, branch):
