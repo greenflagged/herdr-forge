@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  actionList, checkoutOf, collapseMode, expandedSize, findBlocks, isCollapsed, ago, clock, fill, forgeClient, isShown, issueItem, matches, openLink, packScript, parseRemote, projectOf, providerForHost, requestItem, runAction, runScript, span, versionOf, WORKTREE,
+  actionList, checkoutOf, collapseMode, expandedSize, findBlocks, isCollapsed, ago, clock, fill, forgeClient, isShown, issueItem, matches, openLink, packScript, openUrl, parseRemote, projectOf, providerForHost, PS_MARK, psQuote, requestItem, runAction, runScript, span, versionOf, WORKTREE,
 } from "../shared/lib.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -421,7 +421,7 @@ test("runScript: sh here, PowerShell on Windows, with CRLF and the arguments", a
   const calls = [];
   const h = { exec: async (bin, args, opts) => {
     calls.push({ bin, args, on: opts?.on, cwd: opts?.cwd });
-    return { code: 0, stdout: bin === "powershell.exe" ? "a\r\nb\r\n" : "a\nb\n", stderr: "" };
+    return { code: 0, stdout: bin === "sh" ? "a\nb\n" : "a\r\nb\r\n", stderr: "" };
   } };
   const s = { sh: "sh-script", ps: "ps-script" };
   const posix = await runScript(h, s, { cwd: "/w", args: ["feat/x"] });
@@ -429,8 +429,114 @@ test("runScript: sh here, PowerShell on Windows, with CRLF and the arguments", a
   const win = await runScript(h, s, { cwd: "/w", args: ["feat/x"], win: true });
   assert.equal(calls.at(-1).bin, "pwsh");
   assert.match(calls.at(-1).args.at(-1), /\$args = @\('feat\/x'\); ps-script$/);
+  assert.ok(calls.at(-1).args.at(-1).startsWith(`[Console]::Out.WriteLine('${PS_MARK}'); `),
+    "the mark is printed before anything else runs");
   assert.equal(posix.stdout, "a\nb\n");
   assert.equal(win.stdout, "a\nb\n", "CRLF from PowerShell comes back as LF");
+});
+
+test("runScript: a missing pwsh falls back to powershell.exe, whether it throws or answers 9009/127", async () => {
+  const s = { sh: "sh-script", ps: "ps-script" };
+  for (const pwsh of [
+    { code: 9009, stdout: "", stderr: "'pwsh' is not recognized" },
+    { code: 127, stdout: "\n", stderr: "pwsh: not found" },
+    new Error("spawn pwsh ENOENT"),
+  ]) {
+    const calls = [];
+    const h = { exec: async (bin) => {
+      calls.push(bin);
+      if (bin === "pwsh") { if (pwsh instanceof Error) throw pwsh; return pwsh; }
+      return { code: 0, stdout: "from 5.1\r\n", stderr: "" };
+    } };
+    const r = await runScript(h, s, { win: true });
+    assert.deepEqual(calls, ["pwsh", "powershell.exe"], `pwsh ${pwsh.code ?? pwsh.message}`);
+    assert.equal(r.code, 0);
+    assert.equal(r.stdout, "from 5.1\n", "powershell.exe's answer, CRLF translated");
+  }
+});
+
+test("runScript: pwsh's own failure is returned or thrown, not retried in powershell.exe", async () => {
+  const s = { sh: "sh-script", ps: "ps-script" };
+  const calls = [];
+  let answer = { code: 1, stdout: "", stderr: "git: bad ref\r\n" };
+  const h = { exec: async (bin) => {
+    calls.push(bin);
+    if (answer instanceof Error) throw answer;
+    return answer;
+  } };
+  const r = await runScript(h, s, { win: true });
+  assert.deepEqual(calls, ["pwsh"]);
+  assert.equal(r.code, 1);
+  assert.equal(r.stderr, "git: bad ref\n");
+  calls.length = 0;
+  for (const code of [9009, 127]) {
+    calls.length = 0;
+    answer = { code, stdout: `${PS_MARK}\r\n`, stderr: "" };
+    const own = await runScript(h, s, { win: true });
+    assert.deepEqual(calls, ["pwsh"], `the mark means pwsh ran a script that exited ${code}`);
+    assert.equal(own.code, code);
+    assert.equal(own.stdout, "", "the mark is removed from stdout");
+  }
+  calls.length = 0;
+  answer = new Error("timed out");
+  await assert.rejects(() => runScript(h, s, { win: true }), /timed out/);
+  assert.deepEqual(calls, ["pwsh"]);
+});
+
+test("runScript: the mark is removed from a successful run's stdout", async () => {
+  const h = { exec: async () => ({ code: 0, stdout: `${PS_MARK}\r\nmain\r\n`, stderr: "" }) };
+  assert.equal((await runScript(h, { sh: "", ps: "ps-script" }, { win: true })).stdout, "main\n");
+});
+
+test("runScript: with pwsh and powershell.exe both missing, powershell.exe's answer is the result", async () => {
+  const s = { sh: "sh-script", ps: "ps-script" };
+  const missing = { code: 9009, stdout: "", stderr: "is not recognized" };
+  const calls = [];
+  const resolves = { exec: async (bin) => { calls.push(bin); return missing; } };
+  const r = await runScript(resolves, s, { win: true });
+  assert.deepEqual(calls, ["pwsh", "powershell.exe"]);
+  assert.equal(r.code, 9009);
+  calls.length = 0;
+  const throws = { exec: async (bin) => { calls.push(bin); throw new Error(`spawn ${bin} ENOENT`); } };
+  await assert.rejects(() => runScript(throws, s, { win: true }), /spawn powershell\.exe ENOENT/);
+  assert.deepEqual(calls, ["pwsh", "powershell.exe"]);
+});
+
+test("openUrl: a missing pwsh falls back to powershell.exe, a pwsh that started doesn't", async () => {
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  for (const [pwsh, want] of [
+    [{ code: 9009, stdout: "", stderr: "'pwsh' is not recognized" }, ["pwsh", "powershell.exe"]],
+    [new Error("spawn pwsh ENOENT"), ["pwsh", "powershell.exe"]],
+    [{ code: 9009, stdout: `${PS_MARK}\r\n`, stderr: "" }, ["pwsh"]],
+    [{ code: 0, stdout: `${PS_MARK}\r\n`, stderr: "" }, ["pwsh"]],
+  ]) {
+    const calls = [];
+    const exec = async (bin, args) => {
+      if (bin === "xdg-open" || bin === "open") return { code: 9009, stdout: "", stderr: "not recognized" };
+      calls.push(bin);
+      assert.match(args.at(-1), /Start-Process -FilePath 'https:\/\/example\.com\/'$/);
+      if (bin === "pwsh") { if (pwsh instanceof Error) throw pwsh; return pwsh; }
+      return { code: 0, stdout: `${PS_MARK}\r\n`, stderr: "" };
+    };
+    openUrl(exec, "https://example.com/");
+    await settle();
+    assert.deepEqual(calls, want, `pwsh ${pwsh.code ?? pwsh.message}`);
+  }
+});
+
+test("psQuote: doubles the ASCII and the four curly single quotes, each as itself", () => {
+  assert.equal(psQuote("feat/x"), "'feat/x'");
+  assert.equal(psQuote(""), "''");
+  for (const q of ["'", "\u2018", "\u2019", "\u201A", "\u201B"]) assert.equal(psQuote(`a${q}b`), `'a${q}${q}b'`);
+  assert.equal(psQuote("\u201C\u201D\""), "'\u201C\u201D\"'", "double quotes don't end a single-quoted string");
+  assert.equal(psQuote(42), "'42'");
+});
+
+test("runScript: a branch name with a curly apostrophe reaches PowerShell quoted", async () => {
+  const calls = [];
+  const h = { exec: async (bin, args) => { calls.push(args.at(-1)); return { code: 0, stdout: "", stderr: "" }; } };
+  await runScript(h, { sh: "sh-script", ps: "ps-script" }, { args: ["fix/don\u2019t-crash", "o'brien"], win: true });
+  assert.match(calls[0], /\$args = @\('fix\/don\u2019\u2019t-crash', 'o''brien'\); ps-script$/);
 });
 
 test("runScript: another machine without sh falls back to PowerShell, a snippet's own failure doesn't", async () => {

@@ -6,7 +6,7 @@ import {
 import { parseRemote, providerForHost, runScript, focusKey, focusTracker, focusStep, focusLook } from "./lib.js";
 import { PANELS, RESOLVE, RESOLVE_PS, parseConfig, parseFields, forgeLayout, keptBlocks, otherProjects, projectFrom, withConfig, withTimeout,
   rememberedProject, panelSelectionKey, selectedPanels, togglePanel, panelLabel, usableProject, barLanding } from "./window.js";
-import { button, pill } from "./ui.js";
+import { button, capScroll, pill } from "./ui.js";
 
 // Forge: ctrl-shift-f (keys.json: "mod.open:forge-window") turns the whole Herdr window into
 // the Forge layout for the remembered project, and back to the layout you came from.
@@ -288,7 +288,7 @@ export default class Forge extends View {
 
     const { rows, pending } = this.picker ? this.otherRows() : { rows: [], pending: 0 };
     const foot = pending ? `Looking at ${pending} space${pending === 1 ? "" : "s"}…` : rows.length ? null : "No other project is open in a space";
-    const list = v_flex().id("forge-spaces").min_w(240).max_h(360).overflow_y_scrollbar().p(4).gap(1).rounded(6)
+    const list = v_flex().id("forge-spaces").min_w(240).max_h(360).overflow_y_scroll().p(4).gap(1).rounded(6)
       .bg(t.popover).border_1().border_color(t.border).shadow_md()
       .child(div().px(8).py(3).text_size(10.5).text_color(t.dim).child("Choose a project · remembered"))
       .children(rows.map((row) => h_flex().id(`forge-repo-${row.key}`).gap(8).items_center().px(8).py(4).rounded(4)
@@ -305,7 +305,7 @@ export default class Forge extends View {
         .border_1().border_color(this.picker ? t.accent : t.border).hover((st) => st.bg(t.hover))
         .child(div().text_size(11.5).text_color(t.muted).child("Other project"))
         .child(div().text_size(9).text_color(t.dim).child("▾")))
-      .content(list);
+      .content(capScroll("forge-spaces", list));
 
     const selected = p ? this.panelsFor(p) : [];
     const panelDisabled = this.panelBusy || Boolean(this.busy) || this.configReady === false;
