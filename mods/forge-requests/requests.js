@@ -225,3 +225,32 @@ export function nothingToCleanText(plan) {
   if (!plan.kept?.length) return "Nothing left to clean up.";
   return `Nothing to remove. ${cleanupLines(plan).join("; ")}.`;
 }
+
+// The upstream dialog after `upstream-show`: an answer replaces the shown conversation only
+// when it carries this dialog's request (an errored answer has pr null and comments []).
+export function upstreamLoaded(show, out, iid) {
+  const ours = Boolean(out?.pr) && Number(out.pr.iid) === Number(iid);
+  return { show: ours ? out : show, error: out?.error ?? null };
+}
+
+// ...and after a write. out: forge.py's answer; thrown: the message when the call itself failed.
+// -> { show, notice: { text, error }, clear, reload }
+//    clear: empty the comment box; reload: read the conversation again, it may have landed.
+// forge.py's `written`: true, it was written (an error beside it is the re-read's); false,
+// nothing was sent; absent, not known.
+export function upstreamWritten(show, out, iid, thrown = null) {
+  const ours = !thrown && Boolean(out?.pr) && Number(out.pr.iid) === Number(iid);
+  // Saved: it says so, or (a forge.py from before `written`) the conversation came back clean.
+  if (ours && !out.error && out.written !== false) {
+    return { show: out, notice: { text: "Saved", error: false }, clear: true, reload: false };
+  }
+  if (!thrown && out?.written === true) {
+    return { show: ours ? out : show, clear: true, reload: false,
+      notice: { text: `Saved, but couldn't load the conversation again: ${out.error ?? "no answer"}`, error: true } };
+  }
+  if (!thrown && out?.written === false) {
+    return { show, clear: false, reload: false, notice: { text: out.error ?? "Not saved", error: true } };
+  }
+  return { show, clear: false, reload: true, notice: { error: true,
+    text: `Couldn't confirm it was saved: ${thrown ?? out?.error ?? "no answer"}. Check it on the upstream before trying again.` } };
+}

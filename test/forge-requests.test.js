@@ -4,6 +4,7 @@ import { CI, actionLabel, actionList, describe, fill, matches, projectOf, reques
 import {
   checkoutOf, defaultActions, itemOf, mergeTip, mergeBlocked, askText,
   MIGRATIONS, migrationPattern, migrationsOf, orderFacts, clashText, versionKey, nothingToCleanText,
+  upstreamLoaded, upstreamWritten,
 } from "../mods/forge-requests/requests.js";
 import { now, request } from "./fixtures.js";
 
@@ -185,4 +186,42 @@ test("Clean up with nothing to remove says what it kept and why", () => {
     "Nothing to remove. Keep /wt/fix-login: the request's head commit is unknown.");
   assert.equal(nothingToCleanText({ ...none, kept: [{ top: "/wt/a", why: "x" }, { top: "/wt/b", why: "y" }] }),
     "Nothing to remove. Keep /wt/a: x; Keep /wt/b: y.");
+});
+
+// ---- the upstream dialog ----
+
+const shown = { repo: "up/proj", pr: { iid: 5, title: "old" }, comments: [{ body: "earlier" }] };
+const fresh = { repo: "up/proj", pr: { iid: 5, title: "new" }, comments: [{ body: "earlier" }, { body: "thanks" }], error: null };
+
+test("upstreamLoaded replaces the conversation only with this dialog's request", () => {
+  const failed = upstreamLoaded(shown, { repo: null, pr: null, comments: [], error: "HTTP 502" }, 5);
+  assert.equal(failed.show, shown, "an errored answer keeps what is shown");
+  assert.equal(failed.error, "HTTP 502");
+  assert.equal(upstreamLoaded(shown, { ...fresh, pr: { iid: 6 } }, 5).show, shown, "another request isn't shown");
+  assert.deepEqual(upstreamLoaded(shown, fresh, "5"), { show: fresh, error: null });
+  assert.equal(upstreamLoaded(null, { pr: null, comments: [], error: "x" }, 5).show, null, "still loading");
+});
+
+test("upstreamWritten tells saved, saved-but-not-reread, refused and unconfirmed apart", () => {
+  const saved = upstreamWritten(shown, { ...fresh, written: true }, 5);
+  assert.deepEqual([saved.show.pr.title, saved.clear, saved.reload, saved.notice], ["new", true, false, { text: "Saved", error: false }]);
+
+  const reread = upstreamWritten(shown, { repo: null, pr: null, comments: [], error: "429", written: true }, 5);
+  assert.equal(reread.show, shown, "the old conversation stays");
+  assert.equal(reread.clear, true, "it was posted: don't invite a second post");
+  assert.equal(reread.reload, false);
+  assert.ok(reread.notice.error && reread.notice.text.startsWith("Saved, but"));
+
+  const refused = upstreamWritten(shown, { error: "#5 was opened by bo, not ann", written: false }, 5);
+  assert.deepEqual([refused.show, refused.clear, refused.reload], [shown, false, false]);
+  assert.deepEqual(refused.notice, { text: "#5 was opened by bo, not ann", error: true });
+
+  for (const [out, thrown] of [[{ error: "HTTP 500" }, null], [null, "forge.py timed out"]]) {
+    const unsure = upstreamWritten(shown, out, 5, thrown);
+    assert.deepEqual([unsure.show, unsure.clear, unsure.reload], [shown, false, true]);
+    assert.ok(unsure.notice.error && unsure.notice.text.startsWith("Couldn't confirm"));
+  }
+
+  const older = upstreamWritten(shown, { repo: "up/proj", pr: { iid: 5 }, comments: [] }, 5);
+  assert.deepEqual([older.clear, older.notice.text], [true, "Saved"], "a forge.py from before `written`");
 });
