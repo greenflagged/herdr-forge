@@ -1,7 +1,7 @@
 """forge.py's GitHub provider against a fake gh, in a throwaway HOME."""
 import json, os, sqlite3, subprocess, sys, tempfile, time, unittest
 
-from test_forge import FAKES, NOW, SCRIPT, iso
+from test_forge import FAKES, LONG, NOW, SCRIPT, check_cut, iso
 
 P = ["github", "github.com", "acme/shop"]
 UP = "up/proj"  # the upstream's name, the writes' last argument
@@ -376,6 +376,36 @@ class GitHub(unittest.TestCase):
         self.assertEqual((a["ci"]["status"], a["ci"]["url"]), ("running", f"{URL}/commit/m7"))
         self.assertIsNone(b["ci"], "no checks on the merge commit")
         self.assertEqual(len(out["merged"]), 2, "a month-old merge is left out")
+
+    def test_pull_requests_and_merged_carry_their_cleaned_capped_body_as_description(self):
+        now = time.time() * 1000
+        self.routes([
+            [r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"},
+                                                   "repository": {"isFork": False, "parent": None}}}}],
+            [r"pullRequests\(states:MERGED", repo(pullRequests=conn([
+                {**pr(6), "mergedAt": iso(now - 3600000), "body": "Bead: hf-3\u200b",
+                 "mergeCommit": {"oid": "m6", "statusCheckRollup": None}},
+                {**pr(5), "mergedAt": iso(now - 7200000), "body": None,
+                 "mergeCommit": {"oid": "m5", "statusCheckRollup": None}},
+                {**pr(4), "mergedAt": iso(now - 10800000), "body": LONG,
+                 "mergeCommit": {"oid": "m4", "statusCheckRollup": None}}]))],
+            [r"pullRequests\(states:OPEN", repo(pullRequests=conn([
+                pr(7, body="Fix it\x1b[2J\n\nBead: hf-12\tdone"), pr(8, body=None), pr(9, body="y" * 4500),
+                pr(10, body="z" * 4000), pr(11, body=LONG)]))]])
+        a, b, c, d, e = self.run_forge("requests", *P, 60, 0)["requests"]
+        self.assertEqual((a["description"], a["description_cut"]), ("Fix it[2J\n\nBead: hf-12\tdone", False),
+                         "control characters gone, newlines and tabs kept")
+        self.assertEqual((b["description"], b["description_cut"]), ("", False))
+        check_cut(self, c, "y" * 4500, line_start=False)
+        self.assertEqual((d["description"], d["description_cut"]), ("z" * 4000, False), "exactly the cap isn't cut")
+        check_cut(self, e, LONG)
+        self.assertTrue(e["description"].endswith("\nCloses #12\nBead: hf-9"), "the machine lines at the end survive")
+        self.assertTrue(any("updatedAt body commits" in c for c in self.calls()), "the open query asks for body")
+        merged = {r["iid"]: r for r in self.run_forge("merged", *P, 60, 0)["merged"]}
+        self.assertEqual((merged[6]["description"], merged[6]["description_cut"]), ("Bead: hf-3", False))
+        self.assertEqual((merged[5]["description"], merged[5]["description_cut"]), ("", False), "no description: empty")
+        check_cut(self, merged[4], LONG)
+        self.assertTrue(any("author{login} body mergeCommit" in c for c in self.calls()), "the merged query asks for body")
 
     def test_order_asks_compare_for_how_far_behind(self):
         nodes = [{"number": 7, "headRefOid": "sha7", "baseRefName": "main", "mergeStateStatus": "BEHIND",

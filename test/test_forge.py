@@ -20,6 +20,24 @@ def mr(iid, **kw):
             "updated_at": iso(NOW - 3600000), "detailed_merge_status": "mergeable", "has_conflicts": False, **kw}
 
 
+CUT = "\n[… description cut …]\n"
+# Over the 4000-character cap, with its machine lines at the end, as requests often have them.
+LONG = "".join(f"line {i:04d} {'-' * 50}\n" for i in range(100)) + "Closes #12\nBead: hf-9"
+
+
+def check_cut(t, row, original, line_start=True):
+    """A cut description: exactly the cap, the start and the end of the original either side
+    of the cut line, most of it from the start, and the end part starting at a line start."""
+    d = row["description"]
+    t.assertTrue(row["description_cut"], "it says it was cut")
+    t.assertEqual(len(d), 4000, "exactly the cap")
+    head, tail = d.split(CUT)
+    t.assertTrue(original.startswith(head) and original.endswith(tail), "both ends kept, the middle dropped")
+    t.assertGreater(len(head), 2 * len(tail), "most of it from the start")
+    if line_start:
+        t.assertEqual(original[-len(tail) - 1], "\n", "the end part starts at a line start")
+
+
 def issue(iid, labels=(), state="opened", **kw):
     return {"iid": iid, "id": 1000 + iid, "title": f"Issue {iid}", "description": f"text {iid}", "state": state,
             "labels": list(labels), "milestone": None, "assignees": [], "author": {"username": "bo"},
@@ -405,6 +423,33 @@ class Forge(unittest.TestCase):
         n = len(self.calls())
         self.run_forge("merged", *P, 60, 0)
         self.assertEqual(len(self.calls()), n, "a fresh answer comes from the cache")
+
+    def test_requests_and_merged_carry_their_cleaned_capped_description(self):
+        now = time.time() * 1000
+        dirty = "Fix it\x1b[2J\u202e\n\nBead: hf-12\tdone\r"
+        self.routes([
+            [r"merge_requests\?state=opened", {"out": [mr(7, description=dirty), mr(8, description=None),
+                                                       mr(9, description="x" * 4001), mr(10, description="z" * 4000),
+                                                       mr(11, description=LONG)]}],
+            [r"merge_requests\?state=merged&updated_after=", {"out": [
+                mr(6, merged_at=iso(now - 3600000), merge_commit_sha="m6", description="Bead: hf-3\x07"),
+                mr(5, merged_at=iso(now - 7200000), merge_commit_sha="m5", description=None),
+                mr(4, merged_at=iso(now - 10800000), merge_commit_sha="m4", description=LONG)]}],
+            [r"pipelines", {"out": []}],
+            [r"projects/acme%2Fshop$", {"out": {}}],
+        ])
+        a, b, c, d, e = self.run_forge("requests", *P, 60, 0)["requests"]
+        self.assertEqual((a["description"], a["description_cut"]), ("Fix it[2J\n\nBead: hf-12\tdone", False),
+                         "control characters gone, newlines and tabs kept")
+        self.assertEqual((b["description"], b["description_cut"]), ("", False), "no description: empty")
+        check_cut(self, c, "x" * 4001, line_start=False)
+        self.assertEqual((d["description"], d["description_cut"]), ("z" * 4000, False), "exactly the cap isn't cut")
+        check_cut(self, e, LONG)
+        self.assertTrue(e["description"].endswith("\nCloses #12\nBead: hf-9"), "the machine lines at the end survive")
+        merged = {r["iid"]: r for r in self.run_forge("merged", *P, 60, 0)["merged"]}
+        self.assertEqual((merged[6]["description"], merged[6]["description_cut"]), ("Bead: hf-3", False))
+        self.assertEqual((merged[5]["description"], merged[5]["description_cut"]), ("", False), "no description: empty")
+        check_cut(self, merged[4], LONG)
 
     def test_order_gives_behind_files_and_the_targets_migrations(self):
         mig = "db/migration"
