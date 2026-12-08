@@ -17,7 +17,7 @@
 # agents may rely on. Every mod folder carries a copy of this file stamped with its
 # version; edit shared/forge.py and run `npm run sync`.
 
-VERSION = "0.1.6+d8fab6173118"
+VERSION = "0.1.7+f2f9ef351280"
 
 import bisect, json, os, random, re, sqlite3, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -73,6 +73,7 @@ RUNNER_DETAILS_EVERY = 600
 CACHE_DAYS = 7                  # cached answers nobody asked for in a week are deleted
 MERGED_DAYS = 7                 # how far back `merged` looks
 MILESTONE_PAGES = 5             # pages of 100 issues `milestone-issues` walks, most recently updated first
+REQUEST_TEXT_MAX = 4000        # characters of a request's description kept in `requests` / `merged`
 PEEK_MAX_AGE = 3600             # seconds a cached `requests` / `merged` answer may be joined into another,
                                 # and a complete `milestone-issues` answer kept over a partial one
 # `deployments`. A project still deploys while its environment's newest deployment (any status)
@@ -165,6 +166,15 @@ UNTRUSTED_END = "<<<END UNTRUSTED ISSUE DATA>>>"
 def plain_text(s):
     """A description or comment: control characters gone, newlines and tabs kept."""
     return None if s is None else CONTROL.sub(lambda m: m.group() if m.group() in "\n\t" else "", str(s))
+
+
+def described(s):
+    """A request's description for its row: cleaned like an issue's (plain_text), and cut to
+    REQUEST_TEXT_MAX characters so one long description can't swell the answer.
+    `description_cut` says it was cut. Still untrusted: anyone who can open a request wrote it."""
+    text = plain_text(s) or ""
+    cut = len(text) > REQUEST_TEXT_MAX
+    return {"description": text[:REQUEST_TEXT_MAX] if cut else text, "description_cut": cut}
 
 
 def issue_in_branch(iid, branch):
@@ -465,6 +475,7 @@ class GitLab(Cli):
             "fork": m.get("source_project_id") != m.get("target_project_id"),
             "author": (m.get("author") or {}).get("username"), "labels": m.get("labels") or [],
             "created_ms": ms(m["created_at"]), "updated_ms": ms(m["updated_at"]),
+            **described(m.get("description")),
         }
 
     def requests(self):
@@ -618,7 +629,7 @@ class GitLab(Cli):
                 "fork": m.get("source_project_id") != m.get("target_project_id"),
                 "head_sha": m.get("sha"),
                 "merge_sha": m.get("merge_commit_sha") or m.get("squash_commit_sha") or m.get("sha"),
-                "merged_ms": merged_ms, "ci": None,
+                "merged_ms": merged_ms, "ci": None, **described(m.get("description")),
             })
         ci = {}
         for target in sorted({r["target"] for r in out if r["target"]}):
@@ -1068,7 +1079,7 @@ class GitHub(Cli):
     PR_Q = """query($o:String!,$n:String!){repository(owner:$o,name:$n){pullRequests(states:OPEN,first:50,
       orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title url isDraft mergeable autoMergeRequest{enabledAt}
       headRefName baseRefName headRefOid isCrossRepository author{login} labels(first:30){nodes{name}}
-      createdAt updatedAt commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}"""
+      createdAt updatedAt body commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}"""
 
     def _request(self, m):
         commit = ((m.get("commits") or {}).get("nodes") or [{}])[-1].get("commit") or {}
@@ -1086,6 +1097,7 @@ class GitHub(Cli):
             # The checks come with the PR, so request_ci has nothing to add.
             "ci": {"id": None, "status": GH_ROLLUP.get(rollup["state"], "pending"), "url": f"{m['url']}/checks",
                    "updated_ms": ms(m["updatedAt"])} if rollup else None,
+            **described(m.get("body")),
         }
 
     def requests(self):
@@ -1240,7 +1252,7 @@ class GitHub(Cli):
 
     MERGED_Q = """query($o:String!,$n:String!){repository(owner:$o,name:$n){pullRequests(states:MERGED,first:50,
       orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title url headRefName baseRefName headRefOid
-      isCrossRepository mergedAt author{login} mergeCommit{oid statusCheckRollup{state}}}}}}"""
+      isCrossRepository mergedAt author{login} body mergeCommit{oid statusCheckRollup{state}}}}}}"""
 
     def merged(self, since):
         out = []
@@ -1259,6 +1271,7 @@ class GitHub(Cli):
                 "head_sha": m.get("headRefOid"), "merge_sha": oid, "merged_ms": merged_ms,
                 "ci": {"id": None, "status": GH_ROLLUP.get(rollup["state"], "pending"),
                        "url": f"{self.url}/commit/{oid}", "updated_ms": merged_ms} if rollup else None,
+                **described(m.get("body")),
             })
         out.sort(key=lambda r: -r["merged_ms"])
         return out

@@ -178,6 +178,25 @@ class Forge(unittest.TestCase):
         self.run_forge("merged", *P, 60, 0)
         self.assertEqual(len(self.calls()), n, "a fresh answer comes from the cache")
 
+    def test_requests_and_merged_carry_their_cleaned_capped_description(self):
+        now = time.time() * 1000
+        dirty = "Fix it\x1b[2J\u202e\n\nBead: hf-12\tdone\r"
+        self.routes([
+            [r"merge_requests\?state=opened", {"out": [mr(7, description=dirty), mr(8, description=None),
+                                                       mr(9, description="x" * 4001)]}],
+            [r"merge_requests\?state=merged&updated_after=", {"out": [
+                mr(6, merged_at=iso(now - 3600000), merge_commit_sha="m6", description="Bead: hf-3\x07")]}],
+            [r"pipelines", {"out": []}],
+            [r"projects/acme%2Fshop$", {"out": {}}],
+        ])
+        a, b, c = self.run_forge("requests", *P, 60, 0)["requests"]
+        self.assertEqual((a["description"], a["description_cut"]), ("Fix it[2J\n\nBead: hf-12\tdone", False),
+                         "control characters gone, newlines and tabs kept")
+        self.assertEqual((b["description"], b["description_cut"]), ("", False), "no description: empty")
+        self.assertEqual((len(c["description"]), c["description_cut"]), (4000, True), "a long one is cut, and says so")
+        m, = self.run_forge("merged", *P, 60, 0)["merged"]
+        self.assertEqual((m["description"], m["description_cut"]), ("Bead: hf-3", False))
+
     def test_order_gives_behind_files_and_the_targets_migrations(self):
         mig = "db/migration"
         self.routes([

@@ -191,6 +191,26 @@ class GitHub(unittest.TestCase):
         self.assertIsNone(b["ci"], "no checks on the merge commit")
         self.assertEqual(len(out["merged"]), 2, "a month-old merge is left out")
 
+    def test_pull_requests_and_merged_carry_their_cleaned_capped_body_as_description(self):
+        now = time.time() * 1000
+        self.routes([
+            [r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"},
+                                                   "repository": {"isFork": False, "parent": None}}}}],
+            [r"pullRequests\(states:MERGED", repo(pullRequests=conn([
+                {**pr(6), "mergedAt": iso(now - 3600000), "body": "Bead: hf-3\u200b",
+                 "mergeCommit": {"oid": "m6", "statusCheckRollup": None}}]))],
+            [r"pullRequests\(states:OPEN", repo(pullRequests=conn([
+                pr(7, body="Fix it\x1b[2J\n\nBead: hf-12\tdone"), pr(8, body=None), pr(9, body="y" * 4500)]))]])
+        a, b, c = self.run_forge("requests", *P, 60, 0)["requests"]
+        self.assertEqual((a["description"], a["description_cut"]), ("Fix it[2J\n\nBead: hf-12\tdone", False),
+                         "control characters gone, newlines and tabs kept")
+        self.assertEqual((b["description"], b["description_cut"]), ("", False))
+        self.assertEqual((c["description"], c["description_cut"]), ("y" * 4000, True), "a long one is cut, and says so")
+        self.assertTrue(any("updatedAt body commits" in c for c in self.calls()), "the open query asks for body")
+        m, = self.run_forge("merged", *P, 60, 0)["merged"]
+        self.assertEqual((m["description"], m["description_cut"]), ("Bead: hf-3", False))
+        self.assertTrue(any("author{login} body mergeCommit" in c for c in self.calls()), "the merged query asks for body")
+
     def test_order_asks_compare_for_how_far_behind(self):
         nodes = [{"number": 7, "headRefOid": "sha7", "baseRefName": "main", "mergeStateStatus": "BEHIND",
                   "files": {"totalCount": 1, "nodes": [{"path": "a.py"}]}},
