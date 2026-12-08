@@ -4,6 +4,7 @@ import json, os, sqlite3, subprocess, sys, tempfile, time, unittest
 from test_forge import FAKES, NOW, SCRIPT, iso
 
 P = ["github", "github.com", "acme/shop"]
+UP = "up/proj"  # the upstream's name, the writes' last argument
 DAY = 86400000
 URL = "https://github.com/acme/shop"
 
@@ -53,6 +54,50 @@ def status(state, at):
     return {"state": state, "created_at": iso(at)}
 
 
+def gh_parent(name="up/proj", id=9):
+    """The fork probe: this repository forks from `name` (repository id `id`)."""
+    o, n = name.split("/")
+    return [r"isFork", repo(isFork=True, parent={"databaseId": id, "owner": {"login": o}, "name": n})]
+
+
+def there(at="up/proj", id=9, **fields):
+    """The parent as the upstream queries see it: its id and current name."""
+    return {"databaseId": id, "nameWithOwner": at, **fields}
+
+
+def gh_search(nodes, at="up/proj", id=9, q=None, viewer="ann"):
+    """The upstream list's search; q: route only the search for `repo:<q>`."""
+    return [r"search\(query:\$q" + (f".*repo:{q} " if q else ""), {"out": {"data": {
+        "viewer": {"login": viewer}, "repository": there(at, id), "search": {"nodes": nodes}}}}]
+
+
+def gh_mine(author="ann", viewer="ann", at="up/proj", id=9, o=None):
+    """The write's check; o: route only the query on that owner."""
+    return [r"pullRequest\(number:\$i\)\{id author" + (f".*-f o={o} " if o else ""), {"out": {"data": {
+        "viewer": {"login": viewer},
+        "repository": there(at, id, pullRequest={"id": "PR_id", "author": {"login": author} if author else None})}}}]
+
+
+UP_PR = {"id": "PR_id", "number": 34, "title": "Add Windows support", "url": "https://github.com/up/proj/pull/34",
+         "state": "OPEN", "isDraft": False, "body": "body text", "author": {"login": "ann"},
+         "baseRefName": "main", "headRefName": "fix/win", "createdAt": iso(NOW - 3 * DAY), "updatedAt": iso(NOW - 3600000),
+         "comments": {"nodes": [{"id": "C1", "author": {"login": "bo"}, "body": "looks good", "createdAt": iso(NOW - 7200000)}]},
+         "reviews": {"nodes": [{"author": {"login": "sean"}, "state": "CHANGES_REQUESTED", "body": "fix it",
+                                "submittedAt": iso(NOW - 3600000)}]}}
+
+
+def gh_show(at="up/proj", id=9):
+    """The conversation (UPR_Q)."""
+    return [r"pullRequest\(number:\$i\)\{ id number", {"out": {"data": {
+        "viewer": {"login": "ann"}, "repository": there(at, id, pullRequest=UP_PR)}}}]
+
+
+# gh's answer for a repository that isn't there: partial data (viewer), the error, exit 1.
+MISSING = {"out": {"data": {"viewer": {"login": "ann"}, "repository": None},
+                   "errors": [{"type": "NOT_FOUND", "message": "Could not resolve to a Repository with the name 'up/proj'."}]},
+           "exit": 1, "stderr": "gh: Could not resolve to a Repository with the name 'up/proj'."}
+
+
 GENVS = r"repos/acme/shop/environments\?per_page=100$"
 ALL_DEPS = r"repos/acme/shop/deployments\?per_page=100$"
 PDEPS = r"deployments\?environment=production&per_page=10$"
@@ -100,8 +145,7 @@ class GitHub(unittest.TestCase):
 
     def test_pull_requests_carry_their_checks(self):
         self.routes([
-            [r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"},
-                                                   "repository": {"isFork": False, "parent": None}}}}],
+            [r"isFork", repo(isFork=False, parent=None)],
             [r"pullRequests\(states:OPEN", repo(pullRequests=conn([
                 pr(7), pr(8, rollup="FAILURE", mergeable="CONFLICTING", isDraft=True, isCrossRepository=True,
                           autoMergeRequest={"enabledAt": iso(NOW)}),
@@ -119,37 +163,78 @@ class GitHub(unittest.TestCase):
 
     def test_upstream_lists_my_open_prs_on_the_project_the_fork_came_from(self):
         self.routes([
-            [r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"}, "repository": {
-                "isFork": True, "parent": {"owner": {"login": "up"}, "name": "proj"}}}}}],
+            gh_parent(),
             # The local list (our fork): PRs into the fork, none ours.
             [r"pullRequests\(states:OPEN.*-f o=acme -f n=shop$", repo(pullRequests=conn([]))],
-            # The parent's list: ours (ann) and someone else's.
-            [r"pullRequests\(states:OPEN", {"out": {"data": {"repository": {"pullRequests": {"nodes": [
-                pr(5), pr(6, author={"login": "bo"})]}}}}}],
+            # The parent, searched for mine: ours (ann), someone else's, and a hit that isn't a PR.
+            gh_search([pr(5), pr(6, author={"login": "bo"}), {}]),
         ])
-        out = self.run_forge("requests", *P, 60, 0)
+        out = self.run_forge("requests", *P, 0, 0)
         self.assertIsNone(out["error"])
         self.assertIsNone(out["upstream_error"])
         self.assertEqual(out["upstream"]["repo"], "up/proj")
         r, = out["upstream"]["requests"]
         self.assertEqual((r["iid"], r["source"], r["author"]), (5, "b5", "ann"))
         self.assertEqual(r["ci"]["status"], "success", "the check rollup comes with the PR")
+        self.assertTrue(any("repo:up/proj is:pr is:open author:@me" in c for c in self.calls()))
+        self.run_forge("requests", *P, 0, 0)
+        self.assertEqual(sum("isFork" in c for c in self.calls()), 1, "the parent is kept a day")
+        self.run_forge("requests", *P, 0, 1)
+        self.assertEqual(sum("isFork" in c for c in self.calls()), 2, "a forced read asks again")
+
+    def test_a_fork_whose_parent_isnt_visible_isnt_taken_for_not_a_fork(self):
+        self.routes([[r"isFork", repo(isFork=True, parent=None)],
+                     [r"pullRequests\(states:OPEN", repo(pullRequests=conn([]))]])
+        out = self.run_forge("requests", *P, 0, 0)
+        self.assertIn("isn't visible", out["upstream_error"])
+        self.run_forge("requests", *P, 0, 0)
+        self.assertEqual(sum("isFork" in c for c in self.calls()), 2, "nothing was stored")
+
+    def test_upstream_list_follows_a_renamed_parent(self):
+        local = [r"pullRequests\(states:OPEN", repo(pullRequests=conn([]))]
+        self.routes([gh_parent(), gh_search([pr(5)]), gh_show(), local])
+        self.run_forge("requests", *P, 0, 0)
+        self.run_forge("upstream-show", *P, 34, 0, 0)  # a cached conversation on up/proj
+        # Search on the old name is silent about the move; repository() names the new one.
+        moved = gh_search([], at="new/proj", q="up/proj")
+        self.routes([moved, gh_parent("new/proj"), gh_search([pr(5)], at="new/proj", q="new/proj"),
+                     gh_show(at="new/proj"), local])
+        out = self.run_forge("requests", *P, 0, 0)
+        self.assertIsNone(out["upstream_error"])
+        self.assertEqual(out["upstream"]["repo"], "new/proj")
+        self.assertEqual([r["iid"] for r in out["upstream"]["requests"]], [5])
+        self.assertEqual(sum("isFork" in c for c in self.calls()), 2)
+        self.assertTrue(any("repo:new/proj" in c for c in self.calls()))
+        n = sum("pullRequest(number:$i){ id number" in c for c in self.calls())
+        self.run_forge("upstream-show", *P, 34, 3600, 0)
+        self.assertEqual(sum("pullRequest(number:$i){ id number" in c for c in self.calls()), n + 1,
+                         "the old parent's conversation was dropped")
+        # The same parent again: it stays an error.
+        self.routes([gh_search([], at="new/proj", q="new/proj", id=9 + 1), gh_parent("new/proj"), local])
+        out = self.run_forge("requests", *P, 0, 0)
+        self.assertIn("isn't there any more", out["upstream_error"], "a name reused by another repository")
+        self.assertEqual(sum("isFork" in c for c in self.calls()), 3)
+
+    def test_upstream_list_when_the_retry_on_a_new_parent_fails(self):
+        local = [r"pullRequests\(states:OPEN", repo(pullRequests=conn([]))]
+        self.routes([gh_parent(), gh_search([pr(5)]), local])
+        self.run_forge("requests", *P, 0, 0)
+        self.routes([gh_search([], at="new/proj", q="up/proj"), gh_parent("new/proj"),
+                     [r"search\(query:\$q.*repo:new/proj", {"err": "HTTP 502"}], local])
+        out = self.run_forge("requests", *P, 0, 0)
+        self.assertTrue(out["upstream_error"])
+        # Nothing stored for the new parent: a later read, well inside maxAge, asks again.
+        self.routes([gh_parent("new/proj"), gh_search([pr(7)], at="new/proj", q="new/proj"), local])
+        n = len(self.calls())
+        out = self.run_forge("requests", *P, 3600, 0)
+        self.assertTrue(any("repo:new/proj" in c for c in self.calls()[n:]))
+        self.assertEqual((out["upstream"]["repo"], [r["iid"] for r in out["upstream"]["requests"]]), ("new/proj", [7]))
 
     def test_an_upstream_prs_conversation_and_the_writes_its_author_makes(self):
-        fork = {"out": {"data": {"viewer": {"login": "ann"}, "repository": {
-            "isFork": True, "parent": {"owner": {"login": "up"}, "name": "proj"}}}}}
-        prq = {"out": {"data": {"repository": {"pullRequest": {
-            "id": "PR_id", "number": 34, "title": "Add Windows support", "url": "https://github.com/up/proj/pull/34",
-            "state": "OPEN", "isDraft": False, "body": "body text", "author": {"login": "ann"},
-            "baseRefName": "main", "headRefName": "fix/win", "createdAt": iso(NOW - 3 * DAY), "updatedAt": iso(NOW - 3600000),
-            "comments": {"nodes": [{"id": "C1", "author": {"login": "bo"}, "body": "looks good", "createdAt": iso(NOW - 7200000)}]},
-            "reviews": {"nodes": [{"author": {"login": "sean"}, "state": "CHANGES_REQUESTED", "body": "fix it",
-                                   "submittedAt": iso(NOW - 3600000)}]}}}}}}
         self.routes([
-            [r"viewer\{login\}", fork],
-            [r"pullRequest\(number:\$i\)\{", prq],
+            gh_parent(), gh_mine(), gh_show(),
             [r"repos/up/proj/issues/34/comments", {"out": {"id": 1}}],
-            [r"repos/up/proj/pulls/34", {"out": {}}],
+            [r"repos/up/proj/pulls/34", {"out": {"state": "closed"}}],
             [r"markPullRequestReadyForReview", {"out": {"data": {"markPullRequestReadyForReview": {"pullRequest": {"id": "PR_id"}}}}}],
             [r"convertPullRequestToDraft", {"out": {"data": {"convertPullRequestToDraft": {"pullRequest": {"id": "PR_id"}}}}}],
         ])
@@ -159,20 +244,121 @@ class GitHub(unittest.TestCase):
         self.assertEqual((out["pr"]["iid"], out["pr"]["state"], out["pr"]["target"]), (34, "open", "main"))
         self.assertEqual([(c["author"], c["kind"]) for c in out["comments"]], [("bo", "comment"), ("sean", "review")])
         self.assertEqual(out["comments"][1]["state"], "changes_requested")
-        self.run_forge("upstream-comment", *P, 34, "thanks")
+        out = self.run_forge("upstream-comment", *P, 34, "thanks", UP)
+        self.assertIs(out["written"], True)
+        self.assertEqual(out["pr"]["iid"], 34)
         self.assertTrue(any("repos/up/proj/issues/34/comments" in c and "thanks" in c for c in self.calls()))
-        self.run_forge("upstream-state", *P, 34, "close")
+        out = self.run_forge("upstream-state", *P, 34, "close", "Up/Proj")
+        self.assertIs(out["written"], True)
         self.assertTrue(any("repos/up/proj/pulls/34" in c and '"state": "closed"' in c for c in self.calls()))
-        self.run_forge("upstream-ready", *P, 34, "1")
-        self.assertTrue(any("markPullRequestReadyForReview" in c for c in self.calls()))
-        self.run_forge("upstream-ready", *P, 34, "0")
+        self.run_forge("upstream-ready", *P, 34, "1", UP)
+        self.assertTrue(any("markPullRequestReadyForReview" in c and "id=PR_id" in c for c in self.calls()))
+        self.run_forge("upstream-ready", *P, 34, "0", UP)
         self.assertTrue(any("convertPullRequestToDraft" in c for c in self.calls()))
 
+    def test_upstream_writes_are_refused_unless_i_opened_the_request(self):
+        cases = {"someone else's": gh_mine(author="bo"), "another account now": gh_mine(viewer="bo"),
+                 "no author": gh_mine(author=None)}
+        for name, mine in cases.items():
+            with self.subTest(name):
+                self.tearDown(); self.setUp()
+                self.routes([gh_parent(), mine, gh_show()])
+                for cmd, arg in (("upstream-comment", "hi"), ("upstream-state", "close"), ("upstream-ready", "0")):
+                    out = self.run_forge(cmd, *P, 34, arg, UP)
+                    self.assertIn("only its author", out["error"])
+                    self.assertIs(out["written"], False)
+                self.assertFalse(any("-X" in c or "mutation(" in c for c in self.calls()), "nothing was written")
+
+    def test_upstream_writes_fail_closed_and_compare_logins_ignoring_case(self):
+        self.routes([gh_parent(), [r"pullRequest\(number:\$i\)\{id author", {"out": {"data": {
+            "viewer": {"login": "ann"}, "repository": there(pullRequest=None)}}}]])
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
+        self.assertIn("not found", out["error"])
+        self.assertIs(out["written"], False)
+        self.routes([gh_parent(), gh_mine(viewer="Ann"), gh_show(),
+                     [r"repos/up/proj/issues/34/comments", {"out": {"id": 1}}]])
+        self.assertIs(self.run_forge("upstream-comment", *P, 34, "hi", UP)["written"], True)
+
+    def test_upstream_write_answers_say_what_is_known(self):
+        self.routes([gh_parent(), gh_mine(), gh_show(),
+                     [r"repos/up/proj/issues/34/comments", {"out": []}],
+                     [r"repos/up/proj/pulls/34", {"out": {"state": "open"}}]])
+        for cmd, arg in (("upstream-comment", "hi"), ("upstream-state", "close")):
+            out = self.run_forge(cmd, *P, 34, arg, UP)
+            self.assertIn("not with what was written", out["error"])
+            self.assertNotIn("written", out)
+        self.routes([gh_parent(), gh_mine(), [r"repos/up/proj/issues/34/comments", {"err": "HTTP 500"}]])
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
+        self.assertTrue(out["error"])
+        self.assertNotIn("written", out)
+        # Written; the re-read failed.
+        self.routes([gh_parent(), gh_mine(), [r"pullRequest\(number:\$i\)\{ id number", {"err": "HTTP 502"}],
+                     [r"repos/up/proj/issues/34/comments", {"out": {"id": 1}}]])
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
+        self.assertIs(out["written"], True)
+        self.assertIsNone(out["pr"])
+        self.assertTrue(out["error"])
+
+    def test_upstream_writes_refuse_a_renamed_parent_until_sent_its_new_name(self):
+        self.routes([gh_parent(), gh_search([])])
+        self.run_forge("requests", *P, 0, 0)  # remembers up/proj, 9
+        self.routes([
+            gh_mine(at="new/proj", o="up"), gh_mine(o="new", at="new/proj"), gh_parent("new/proj"),
+            gh_show(at="new/proj"),
+            [r"repos/new/proj/issues/34/comments", {"out": {"id": 1}}]])
+        # Sent with the old name (a dialog opened before the rename): looked up again, then refused.
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
+        self.assertIs(out["written"], False)
+        self.assertIn("is now new/proj", out["error"])
+        self.assertFalse(any("-X" in c for c in self.calls()))
+        # With the name the list now shows, it is written there.
+        out = self.run_forge("upstream-comment", *P, 34, "hi", "new/proj")
+        self.assertIs(out["written"], True)
+        self.assertEqual(out["repo"], "new/proj")
+        writes = [c for c in self.calls() if "-X" in c]
+        self.assertEqual(len(writes), 1)
+        self.assertIn("repos/new/proj/issues/34/comments", writes[0])
+
+    def test_an_iid_is_not_carried_over_to_another_upstream(self):
+        def replaced():
+            self.tearDown(); self.setUp()
+            self.routes([gh_parent(), gh_search([])])
+            self.run_forge("requests", *P, 0, 0)  # remembers up/proj, 9
+            self.routes([
+                [r"pullRequest\(number:\$i\).*-f o=up -f n=proj", MISSING],
+                gh_parent("other/proj", 5), gh_mine(at="other/proj", id=5, o="other"), gh_show(at="other/proj", id=5)])
+        replaced()
+        out = self.run_forge("upstream-show", *P, 34, 0, 1)
+        self.assertIsNone(out["pr"])
+        self.assertIn("is now other/proj", out["error"])
+        self.assertFalse(any("-f o=other" in c for c in self.calls()), "#34 there is another request")
+        replaced()
+        out = self.run_forge("upstream-comment", *P, 34, "hi", UP)
+        self.assertIs(out["written"], False)
+        self.assertIn("is now other/proj", out["error"])
+        self.assertFalse(any("-X" in c or "-f o=other" in c for c in self.calls()))
+        # The cache now holds other/proj. With the name the dialog means: refused before any call.
+        n = len(self.calls())
+        out = self.run_forge("upstream-comment", *P, 34, "hi", "up/proj")
+        self.assertIs(out["written"], False)
+        self.assertEqual(len(self.calls()), n)
+        # Without the name every write refuses before any call.
+        out = self.run_forge("upstream-ready", *P, 34, "1")
+        self.assertIs(out["written"], False)
+        self.assertIn("upstream's name is missing", out["error"])
+        self.assertEqual(len(self.calls()), n)
+
+    def test_upstream_show_notices_a_parent_that_is_gone(self):
+        self.routes([gh_parent(), [r"pullRequest\(number:\$i\)", MISSING]])
+        out = self.run_forge("upstream-show", *P, 34, 0, 1)
+        self.assertIn("isn't there any more", out["error"])
+        self.assertEqual(sum("isFork" in c for c in self.calls()), 2, "looked up again")
+
     def test_upstream_writes_are_refused_for_a_repository_that_is_not_a_fork(self):
-        self.routes([[r"viewer\{login\}", {"out": {"data": {"viewer": {"login": "ann"},
-                                                   "repository": {"isFork": False, "parent": None}}}}]])
-        out = self.run_forge("upstream-comment", *P, 1, "hi")
+        self.routes([[r"isFork", repo(isFork=False, parent=None)]])
+        out = self.run_forge("upstream-comment", *P, 1, "hi", UP)
         self.assertIn("isn't a fork", out["error"])
+        self.assertIs(out["written"], False)
         self.assertEqual([], [c for c in self.calls() if "up/proj" in c], "nothing was written")
 
     def test_merged_pull_requests_carry_their_merge_commits_checks(self):
