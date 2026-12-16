@@ -1224,6 +1224,59 @@ class Forge(unittest.TestCase):
             self.assertIsNone(out["user"], odd)
             self.assertIn("didn't answer with an account", out["error"])
 
+    # -- request-state, pipeline-status: fresh, uncached reads --
+
+    def test_request_state_reads_one_request_fresh_every_time(self):
+        self.routes([[r"api --hostname gitlab.com projects/acme%2Fshop/merge_requests/9$", {"out": mr(9, state="closed")}]])
+        self.assertEqual(self.run_forge("request-state", *P, 9), {"iid": 9, "state": "closed"})
+        self.routes([[r"merge_requests/9$", {"out": mr(9, state="merged")}]])
+        self.assertEqual(self.run_forge("request-state", *P, 9), {"iid": 9, "state": "merged"}, "never cached")
+        self.assertEqual(len(self.calls()), 2, "one forge call each")
+
+    def test_pipeline_status_reads_any_pipeline_by_id(self):
+        self.routes([[r"api --hostname gitlab.com projects/acme%2Fshop/pipelines/4321$",
+                      {"out": {"id": 4321, "iid": 50, "status": "waiting_for_resource", "sha": "abc"}}]])
+        self.assertEqual(self.run_forge("pipeline-status", *P, 4321), {"id": 4321, "status": "waiting_for_resource"})
+        self.assertEqual(self.run_forge("pipeline-status", *P, 4321)["status"], "waiting_for_resource")
+        self.assertEqual(len(self.calls()), 2, "never cached")
+
+    def test_fresh_reads_refuse_a_bad_number_before_any_call(self):
+        for cmd in ("request-state", "pipeline-status"):
+            for bad in ("0", "-3", "07", "+7", " 7", "7a", "1.5", "", "1" * 19):
+                out = self.run_forge(cmd, *P, bad)
+                self.assertIn("whole number above 0", out["error"], (cmd, bad))
+            out = self.run_forge(cmd, *P)
+            self.assertIn("whole number above 0", out["error"], "a missing argument")
+        self.assertEqual(self.calls(), [])
+
+    def test_fresh_reads_answer_only_the_thing_asked_for(self):
+        for answer in (mr(8), {**mr(9), "iid": "9"}, [mr(9)], "null", {"id": 9}):
+            self.routes([[r"merge_requests/9$", {"out": answer}]])
+            out = self.run_forge("request-state", *P, 9)
+            self.assertEqual(out, {"error": "the forge answered, but not with merge request 9"}, answer)
+        for state in ("Merged", "merged; rm -rf", "", None, 3, "x" * 41):
+            self.routes([[r"merge_requests/9$", {"out": mr(9, state=state)}]])
+            out = self.run_forge("request-state", *P, 9)
+            self.assertEqual(out, {"error": "the forge's state for merge request 9 isn't a plain word"}, state)
+        self.routes([[r"pipelines/5$", {"out": {"id": 6, "status": "success"}}]])
+        self.assertIn("not with pipeline 5", self.run_forge("pipeline-status", *P, 5)["error"])
+        self.routes([[r"pipelines/5$", {"out": {"id": 5, "status": "SUCCESS"}}]])
+        self.assertIn("isn't a plain word", self.run_forge("pipeline-status", *P, 5)["error"])
+
+    def test_fresh_reads_pass_on_forge_errors(self):
+        self.routes([[r"merge_requests/9$", {"err": "404 Not found (HTTP 404)"}]])
+        self.assertIn("404", self.run_forge("request-state", *P, 9)["error"])
+
+    @unittest.skipIf(any(os.path.exists(f"{d}/glab") for d in ["/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"]),
+                     "a real glab is installed where forge.py looks")
+    def test_fresh_reads_report_a_missing_cli(self):
+        for cmd in ("request-state", "pipeline-status"):
+            r = subprocess.run([sys.executable, "-I", SCRIPT, cmd, *P, "5"], capture_output=True, text=True,
+                               env={"HOME": self.home, "PATH": "/nonexistent"})
+            out = json.loads(r.stdout)
+            self.assertTrue(out.get("nocli"), cmd)
+            self.assertIn("glab", out["error"])
+
     # -- issues --
 
     def sync_issues(self, issues, labels=()):

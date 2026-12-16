@@ -17,7 +17,7 @@
 # agents may rely on. Every mod folder carries a copy of this file stamped with its
 # version; edit shared/forge.py and run `npm run sync`.
 
-VERSION = "0.1.7+3734e833d765"
+VERSION = "0.1.8+7d3665e0d604"
 
 import bisect, json, os, random, re, sqlite3, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -171,6 +171,18 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u206
 def one_line(s):
     """A title, label or name as one plain line: no control characters, whitespace collapsed."""
     return None if s is None else " ".join(CONTROL.sub(" ", str(s)).split())
+
+
+# A request's state or a pipeline's status, as `request-state` and `pipeline-status` answer it.
+WORD = re.compile(r"[a-z_]{1,40}")
+
+
+def positive(a, k, what):
+    """Argument `k` as a whole number above 0, written plainly (`7`, not `07`, `+7` or ` 7`)."""
+    v = a[k] if len(a) > k else ""
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", v):
+        raise RuntimeError(f"{what} must be a whole number above 0, not {v[:40]!r}")
+    return int(v)
 
 
 # `context` wraps what came from the forge in these, for the triage agent.
@@ -507,6 +519,25 @@ class Cli:
         if not (isinstance(out, dict) and ok(out)):
             raise RuntimeError("the forge answered, but not with what was written")
 
+    # -- one request's state, one pipeline's status (`request-state`, `pipeline-status`) --
+    # Fresh reads, never cached: one forge call each. Providers implement both.
+
+    def request_state(self, iid):
+        raise RuntimeError(f"request-state isn't supported on {self.name}")
+
+    def pipeline_status(self, pid):
+        raise RuntimeError(f"pipeline-status isn't supported on {self.name}")
+
+    @staticmethod
+    def _one(obj, key, want, word, what):
+        """The answer must be the one thing asked for (its `key` is `want`), and its state a
+        plain word. The word is checked, never echoed: the error names only what was asked."""
+        if not isinstance(obj, dict) or type(obj.get(key)) is not int or obj[key] != want:
+            raise RuntimeError(f"the forge answered, but not with {what} {want}")
+        if not isinstance(word, str) or not WORD.fullmatch(word):
+            raise RuntimeError(f"the forge's state for {what} {want} isn't a plain word")
+        return word
+
 
 class GitLab(Cli):
     name = "gitlab"
@@ -826,6 +857,17 @@ class GitLab(Cli):
             "status": p["status"], "source": "request" if p.get("source") == "merge_request_event" else (p.get("source") or ""),
             "updated_ms": ms(p.get("updated_at")), "url": p["web_url"],
         } for p in self.api(f"{self.project}/pipelines?per_page=20")]
+
+    def request_state(self, iid):
+        """opened, closed, locked or merged."""
+        m = self.api(f"{self.project}/merge_requests/{iid}")
+        return {"iid": iid, "state": self._one(m, "iid", iid, m.get("state") if isinstance(m, dict) else None,
+                                               "merge request")}
+
+    def pipeline_status(self, pid):
+        p = self.api(f"{self.project}/pipelines/{pid}")
+        return {"id": pid, "status": self._one(p, "id", pid, p.get("status") if isinstance(p, dict) else None,
+                                               "pipeline")}
 
     def jobs(self, pid):
         jobs = self.api(f"{self.project}/pipelines/{pid}/jobs?per_page=100&include_retried=false")
@@ -1504,6 +1546,20 @@ class GitHub(Cli):
 
     def pipelines(self):
         return [self.run_out(r) for r in self.api(f"{self.repo}/actions/runs?per_page=20")["workflow_runs"]]
+
+    def request_state(self, iid):
+        """GitLab's words: opened, closed or merged (a merged PR is closed with a merged_at)."""
+        pr = self.api(f"{self.repo}/pulls/{iid}")
+        state = None
+        if isinstance(pr, dict):
+            state = "merged" if pr.get("merged_at") else {"open": "opened", "closed": "closed"}.get(pr.get("state"))
+        return {"iid": iid, "state": self._one(pr, "number", iid, state, "pull request")}
+
+    def pipeline_status(self, pid):
+        """One workflow run's status in GitLab's words, as `pipelines` gives it."""
+        r = self.api(f"{self.repo}/actions/runs/{pid}")
+        status = gh_status(r.get("status"), r.get("conclusion")) if isinstance(r, dict) else None
+        return {"id": pid, "status": self._one(r, "id", pid, status, "workflow run")}
 
     def jobs(self, pid):
         jobs = self.api(f"{self.repo}/actions/runs/{pid}/jobs?per_page=100")["jobs"]
@@ -3084,6 +3140,9 @@ def main(argv):
         "order": lambda: p.order(age(0), force(1), a[2] if len(a) > 2 else ""),
         "pipelines": lambda: p.pipelines(age(0), force(1)),
         "jobs": lambda: p.jobs(int(a[0]), age(1), force(2)),
+        # One request's state and one pipeline's status, read fresh (no cache, no maxAge).
+        "request-state": lambda: p.forge.request_state(positive(a, 0, "the request's iid")),
+        "pipeline-status": lambda: p.forge.pipeline_status(positive(a, 0, "the pipeline's id")),
         "pipeline-act": lambda: p.pipeline_act(int(a[0]), a[1]),
         "runners": lambda: p.runners(age(0), force(1)),
         "runner-act": lambda: p.runner_act(int(a[0]), a[1]),

@@ -132,6 +132,30 @@ class GitHub(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
+    # -- request-state, pipeline-status: fresh, uncached reads --
+
+    def test_request_state_in_gitlabs_words(self):
+        for answer, state in (({"state": "open", "merged_at": None}, "opened"),
+                              ({"state": "closed", "merged_at": None}, "closed"),
+                              ({"state": "closed", "merged_at": "2026-12-01T00:00:00Z"}, "merged")):
+            self.routes([[r"api --hostname github.com repos/acme/shop/pulls/12$", {"out": {"number": 12, **answer}}]])
+            self.assertEqual(self.run_forge("request-state", *P, 12), {"iid": 12, "state": state}, answer)
+        self.assertEqual(len(self.calls()), 3, "never cached")
+        self.routes([[r"pulls/12$", {"out": {"number": 13, "state": "open"}}]])
+        self.assertIn("not with pull request 12", self.run_forge("request-state", *P, 12)["error"])
+        self.routes([[r"pulls/12$", {"out": {"number": 12, "state": "draft"}}]])
+        self.assertIn("isn't a plain word", self.run_forge("request-state", *P, 12)["error"])
+
+    def test_pipeline_status_is_one_workflow_run_by_id(self):
+        self.routes([[r"api --hostname github.com repos/acme/shop/actions/runs/900$",
+                      {"out": {"id": 900, "run_number": 4, "status": "completed", "conclusion": "cancelled"}}]])
+        self.assertEqual(self.run_forge("pipeline-status", *P, 900), {"id": 900, "status": "canceled"})
+        self.routes([[r"actions/runs/900$", {"out": {"id": 900, "status": "in_progress", "conclusion": None}}]])
+        self.assertEqual(self.run_forge("pipeline-status", *P, 900)["status"], "running")
+        self.routes([[r"actions/runs/900$", {"out": {"id": 4, "status": "completed", "conclusion": "success"}}]])
+        self.assertIn("not with workflow run 900", self.run_forge("pipeline-status", *P, 900)["error"])
+        self.assertIn("whole number above 0", self.run_forge("pipeline-status", *P, "0")["error"])
+
     def sync_issues(self, issues):
         self.routes([[r"issues\(first:100,after:\$after,orderBy", repo(issues=conn(issues))],
                      [r"repos/acme/shop/labels", {"out": [{"name": "bug", "color": "d73a4a", "description": ""}]}],

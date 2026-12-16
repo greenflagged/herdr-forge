@@ -143,6 +143,8 @@ const out = await this.forge(["pipelines", provider, host, repo, maxAge, force ?
 | `deployments P <maxAge> <force> [environment]` | `Deployments` (below): whether the project deploys, and which merges in the cached `merged` answer a successful deployment includes. **Read `merged` first**: this never fetches it. `environment`: forge.json's `requests.deploy.environment`; empty picks the production-like one. Internal: Workstream reads it today |
 | `pipelines P <maxAge> <force>` | `{pipelines: [Pipeline], at, error}` |
 | `jobs P <pipelineId> <maxAge> <force>` | `{jobs: [Job], at, error}` |
+| `request-state P <iid>` | `{iid, state}`: one request's state, read fresh (one forge call, never cached; no maxAge). GitLab: `opened`, `closed`, `locked` or `merged`. Unlike `requests` and `merged`, it sees a request closed without merging. Answers `{error}` instead when the read fails (below) |
+| `pipeline-status P <pipelineId>` | `{id, status}`: one pipeline's status, read fresh like `request-state`. The status is one of the `Pipeline.status` words. Unlike `pipelines`, it reaches any pipeline, not only the 20 newest. Answers `{error}` instead when the read fails |
 | `pipeline-act P <pipelineId> retry\|cancel` | `{ok}` |
 | `runners P <maxAge> <force>` | `{runners: [Runner], jobs: [CiJob], at, error}` |
 | `runner-act P <runnerId> pause\|resume` | `{ok}`: GitLab only, and only a runner the last `runners` listed; GitHub has no pause and answers an error |
@@ -168,6 +170,12 @@ const out = await this.forge(["pipelines", provider, host, repo, maxAge, force ?
 | `accept-all P` | `{accepted, failed, more}` |
 | `skill <status\|install> <name> <text> [replace]` | `{installed, current, older, foreign, version, path}`: `foreign` is a same-named skill that didn't come from herdr-forge (its first line after the frontmatter isn't `<!-- Shipped with herdr-forge X.Y.Z`); install leaves it alone unless given `replace` |
 | `version` | `{version, shapes}` |
+
+**Fresh reads** (`request-state`, `pipeline-status`). The iid or id must be a whole number above 0, written
+plainly (`7`, not `07` or `+7`); anything else is refused before any forge call. The answer is the one thing
+asked for: when the forge's object doesn't carry that iid or id, or its state isn't a plain word (`[a-z_]`, at
+most 40 characters), the command answers `{error}`, never a guess. Nothing is cached or dropped, and every call
+reaches the forge, so poll them sparingly; a rate-limit pause on the host answers `{error}` without calling.
 
 **Upstream list.** The parent is looked up at most once a day, on a forced read, and when the forge says it's
 gone, so a project that isn't a fork pays nothing per refresh. The upstream list is cached apart from the main
@@ -393,6 +401,9 @@ mixes PRs into issues). Mods must cope with the nulls:
   `allow_failure` always false, `duration` null until the job completes. `retry` reruns the
   failed jobs when the run failed, was cancelled or timed out, else the whole run; `cancel`
   cancels the run.
+- `request-state` reads the PR (`pulls/<n>`): `opened`, `closed`, or `merged` for a closed PR with a merge
+  time; never `locked`. `pipeline-status` takes a workflow run's `id` (as `Pipeline.id` gives it, not its run
+  number) and answers its status in the same words as `pipelines`.
 - `Runner`: the repository's own self-hosted runners (not the organisation's); listing them
   needs admin rights, and without them `runners`
   answers that error (with `jobs` still filled). Details come with the list: `tags` are the
