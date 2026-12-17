@@ -142,6 +142,7 @@ const out = await this.forge(["pipelines", provider, host, repo, maxAge, force ?
 | `deployed P <sha> <text>` | `{ok}`: records that the deploy check said this merge commit is live. Final: `merged` returns it as `deployed` from then on, and the panel stops checking. Kept 90 days |
 | `deployments P <maxAge> <force> [environment]` | `Deployments` (below): whether the project deploys, and which merges in the cached `merged` answer a successful deployment includes. **Read `merged` first**: this never fetches it. `environment`: forge.json's `requests.deploy.environment`; empty picks the production-like one. Internal: Workstream reads it today |
 | `pipelines P <maxAge> <force>` | `{pipelines: [Pipeline], at, error}` |
+| `summary P <maxAge> <force>` | `{summary: Summary \| null, at, error}`: one project's row for a dashboard that shows one row per project, in one run of about three forge calls: the default branch, the open issue and request counts, the branch's last pipeline and the last deployment (`Summary`, below). Counts come from the forge's own totals: no issue list is read or synced. `summary` is null until one fetch succeeds. Internal: read by dashboards outside this repo |
 | `jobs P <pipelineId> <maxAge> <force>` | `{jobs: [Job], at, error}` |
 | `request-state P <iid>` | `{iid, state}`: one request's state, read fresh (one forge call, never cached; no maxAge). GitLab: `opened`, `closed`, `locked` or `merged`. Unlike `requests` and `merged`, it sees a request closed without merging. Answers `{error}` instead when the read fails (below) |
 | `pipeline-status P <pipelineId>` | `{id, status}`: one pipeline's status, read fresh like `request-state`. The status is one of the `Pipeline.status` words. Unlike `pipelines`, it reaches any pipeline, not only the 20 newest. Answers `{error}` instead when the read fails |
@@ -343,6 +344,23 @@ Deployments {environment, named, deploys, url, latest: {sha, ref, at_ms} | null,
            once `production` is known: so a case variant past page 3, or a forge.json-named
            environment that isn't on the pages read, is missed (the named one is then read
            under the name as given, with url null)
+Summary    {default_branch, issues: {open}, requests: {open, capped}, pipeline: Pipeline | null,
+            deployment: {environment, sha, ref, at_ms, url} | null, unread: ["pipeline" | "deployment"]}
+           default_branch: the forge's own; null for an empty repository. issues.open: open
+           issues as the logged-in account sees them, pull requests not counted. requests.open:
+           open requests; capped: the count stopped at a page limit (always false today: both
+           forges count exactly). The branch and both counts are one read: when it fails, the
+           fetch fails and the last good summary comes back beside `error`.
+           pipeline: the newest pipeline on default_branch that isn't a request's (GitHub: one
+           workflow run, `name` says which). deployment: the newest successful deployment to the
+           environment `deployments` picks with no name; sha, ref and at_ms as in
+           `Deployments.latest`, url the environment's page.
+           unread: the optional parts this fetch didn't refresh: the read failed, the time budget
+           ran out before it (no read is started past it), or the environment list can't say (no
+           list, or one cut short with nothing production-like in it). A part named there keeps
+           the last summary's value (a pipeline only while default_branch is unchanged), so it
+           is null only when it was never read. null without `unread`: there is none. Each
+           part carries its own time (updated_ms, at_ms); `at` is the fetch's
 Pipeline   {id, iid, ref, sha, status, source, updated_ms, url, name?} ref: "main" or "!811";
            source: "request" (an MR/PR pipeline), else the forge's word (push, schedule, web...);
            name: the workflow's name (GitHub only)
@@ -426,6 +444,11 @@ mixes PRs into issues). Mods must cope with the nulls:
   Enterprise Server answers `error` on every poll. `issue-notes` is one GraphQL call; bot
   authors read `name[bot]`, as REST and `show` name them.
 - Velocity comes from search (`is:pr is:merged merged:>=...`), which stops at 1000 results.
+- `summary`: the counts are GraphQL totals (`issues(states:OPEN)` leaves pull requests out, as
+  REST's `open_issues_count` doesn't). The pipeline is read from the branch's newest 10 runs and
+  the deployment from the environment's newest 10 deployments, as the first whose latest status
+  is `SUCCESS` (a superseded one turns `inactive`). A full page with no answer (10 request runs,
+  10 unsuccessful deployments) names the part in `unread`; a shorter one means none.
 - `deployments`: a deployment's outcome is in its statuses, one call per deployment until it
   has a `success`, `failure`, `error` or `inactive` one; one with none after a day is asked
   hourly. A superseded deployment keeps its `success`. Environments come from the environments
@@ -638,6 +661,8 @@ several versions of forge.py against the same databases. The rules that keep tha
   another shape is a miss. Change an answer's shape: bump `SHAPES`. Each shape has its
   own cache row (`<key>@<shape>`, e.g. `pipelines@2`), so two versions polling the same
   thing don't keep overwriting each other's answer; dropping a key drops every shape.
+- **Fields added to an answer within one shape may be missing from a row an older forge.py
+  cached**, for up to that answer's maxAge: read a missing added field as unknown.
 - **The schema only grows.** Migrations (`MIGRATIONS`, tracked in `PRAGMA user_version`)
   only add tables, columns and indexes, and every statement names its columns. An older
   forge.py then works on a database a newer one migrated.

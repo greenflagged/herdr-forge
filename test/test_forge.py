@@ -1224,6 +1224,125 @@ class Forge(unittest.TestCase):
             self.assertIsNone(out["user"], odd)
             self.assertIn("didn't answer with an account", out["error"])
 
+    # -- summary --
+
+    def summary_routes(self, branch="main", issues=12, requests=3, pipelines=None, envs=None, deps=None):
+        """The core GraphQL answer, then the optional reads (each a route answer, or None for an error)."""
+        now = time.time() * 1000
+        pl = {"id": 40, "iid": 7, "ref": branch, "sha": "p40", "status": "success", "source": "push",
+              "updated_at": iso(now - 60000), "web_url": "https://gitlab.com/acme/shop/-/pipelines/40"}
+        core = {"data": {"project": {"repository": {"rootRef": branch}, "issueStatusCounts": {"opened": issues},
+                                     "mergeRequests": {"count": requests}}}}
+        return [[r"graphql .*issueStatusCounts", {"out": core}],
+                [r"pipelines\?ref=[^&]+&per_page=1$", pipelines or {"out": [pl]}],
+                [ENVS, envs or {"out": [env(2, "production"), env(3, "review/x")]}],
+                [r"deployments\?environment=production&status=success&order_by=id&sort=desc&per_page=1$",
+                 deps or {"out": [dep(5, "d5", now - 3600000)]}]]
+
+    def test_summary_answers_one_projects_row_in_one_run(self):
+        self.routes(self.summary_routes())
+        out = self.run_forge("summary", *P, 600, 0)
+        self.assertIsNone(out["error"])
+        s = out["summary"]
+        self.assertEqual((s["default_branch"], s["issues"], s["requests"], s["unread"]),
+                         ("main", {"open": 12}, {"open": 3, "capped": False}, []))
+        self.assertEqual((s["pipeline"]["id"], s["pipeline"]["ref"], s["pipeline"]["status"], s["pipeline"]["source"]),
+                         (40, "main", "success", "push"), "the Pipeline shape, as `pipelines` gives it")
+        self.assertEqual(s["deployment"]["environment"], "production")
+        self.assertEqual((s["deployment"]["sha"], s["deployment"]["ref"]), ("d5", "main"))
+        self.assertEqual(s["deployment"]["url"], "https://gitlab.com/acme/shop/-/environments/2")
+        self.assertIsInstance(s["deployment"]["at_ms"], int)
+        self.assertEqual(len(self.calls()), 4, "one GraphQL call, the pipeline, the environments, the deployment")
+        self.assertFalse(any("issues?" in c or "/issues" in c for c in self.calls()), "no issue list read")
+        self.assertIn("pipelines?ref=main&per_page=1", self.calls()[1])
+        self.run_forge("summary", *P, 600, 0)
+        self.assertEqual(len(self.calls()), 4, "cached")
+        self.run_forge("summary", *P, 0, 0)
+        self.assertEqual(len(self.calls()), 7, "refetched; the environment list keeps its hourly floor")
+        self.assertIsNotNone(self.db().execute("SELECT 1 FROM cache WHERE k='summary@2'").fetchone())
+
+    def test_summary_keeps_the_last_good_answer_when_the_core_read_fails(self):
+        self.routes(self.summary_routes())
+        good = self.run_forge("summary", *P, 600, 0)["summary"]
+        self.routes([[r"graphql", {"err": "glab: 500 Internal Server Error (HTTP 500)"}]])
+        out = self.run_forge("summary", *P, 0, 1)
+        self.assertEqual(out["summary"], good)
+        self.assertIn("HTTP 500", out["error"])
+        self.tmp.cleanup(); self.setUp()
+        self.routes([[r"graphql", {"out": {"data": {"project": None}}}]])
+        out = self.run_forge("summary", *P, 600, 0)
+        self.assertEqual((out["summary"], out["at"]), (None, 0))
+        self.assertIn("project not found", out["error"])
+        for counts in ({"opened": None}, {"opened": "12"}, None):
+            self.tmp.cleanup(); self.setUp()
+            self.routes([[r"graphql", {"out": {"data": {"project": {"repository": {"rootRef": "main"},
+                          "issueStatusCounts": counts, "mergeRequests": {"count": 1}}}}}]])
+            out = self.run_forge("summary", *P, 600, 0)
+            self.assertIsNone(out["summary"], counts)
+            self.assertIn("open counts", out["error"])
+            self.assertEqual(len(self.calls()), 1, "nothing read past a bad core")
+
+    def test_summary_parts_not_refreshed_keep_their_last_value_and_say_so(self):
+        # Never read: null and unread, which is "can't tell", not "none".
+        self.routes(self.summary_routes(pipelines={"err": "glab: 403 Forbidden (HTTP 403)"},
+                                        deps={"err": "glab: 502 Bad Gateway (HTTP 502)"}))
+        out = self.run_forge("summary", *P, 600, 0)
+        s = out["summary"]
+        self.assertIsNone(out["error"], "an optional part fails soft")
+        self.assertEqual((s["pipeline"], s["deployment"], s["unread"]), (None, None, ["pipeline", "deployment"]))
+        self.assertEqual(s["issues"]["open"], 12)
+        # Read once, then failing: the last good one stays, still named in unread.
+        self.routes(self.summary_routes())
+        good = self.run_forge("summary", *P, 0, 0)["summary"]
+        self.assertEqual(good["unread"], [])
+        self.routes(self.summary_routes(issues=13, pipelines={"err": "glab: timeout"}, deps={"err": "glab: timeout"}))
+        s = self.run_forge("summary", *P, 0, 0)["summary"]
+        self.assertEqual((s["issues"]["open"], s["pipeline"], s["deployment"], s["unread"]),
+                         (13, good["pipeline"], good["deployment"], ["pipeline", "deployment"]))
+        # A carried pipeline belongs to its branch: a new default branch drops it.
+        self.routes(self.summary_routes(branch="trunk", pipelines={"err": "glab: timeout"}))
+        s = self.run_forge("summary", *P, 0, 0)["summary"]
+        self.assertEqual((s["default_branch"], s["pipeline"], s["unread"]), ("trunk", None, ["pipeline"]))
+        self.assertEqual(s["deployment"]["sha"], "d5")
+
+    def test_summary_says_none_only_when_it_knows(self):
+        # A complete environment list with nothing production-like: none, and no deployments call.
+        self.routes(self.summary_routes(envs={"out": [env(3, "review/x"), env(4, "staging", "staging")]}))
+        s = self.run_forge("summary", *P, 600, 0)["summary"]
+        self.assertEqual((s["deployment"], s["unread"]), (None, []))
+        self.assertFalse(any("deployments?" in c for c in self.calls()))
+        # A production environment with no successful deployment: none too.
+        self.tmp.cleanup(); self.setUp()
+        self.routes(self.summary_routes(pipelines={"out": []}, deps={"out": []}))
+        s = self.run_forge("summary", *P, 600, 0)["summary"]
+        self.assertEqual((s["pipeline"], s["deployment"], s["unread"]), (None, None, []))
+        # An unreadable environment list can't say.
+        self.tmp.cleanup(); self.setUp()
+        self.routes(self.summary_routes(envs={"err": "glab: 403 Forbidden (HTTP 403)"}))
+        s = self.run_forge("summary", *P, 600, 0)["summary"]
+        self.assertEqual((s["deployment"], s["unread"]), (None, ["deployment"]))
+        # An empty repository has no branch, so no pipeline to read: none.
+        self.tmp.cleanup(); self.setUp()
+        self.routes(self.summary_routes(branch=None))
+        s = self.run_forge("summary", *P, 600, 0)["summary"]
+        self.assertEqual((s["default_branch"], s["pipeline"], s["unread"]), (None, None, []))
+        self.assertFalse(any("pipelines" in c for c in self.calls()))
+
+    def test_summary_skips_optional_reads_past_the_time_budget(self):
+        self.routes(self.summary_routes())
+        good = self.run_forge("summary", *P, 600, 0)["summary"]
+        n = len(self.calls())
+        s = self.run_forge("summary", *P, 0, 0, HERDR_FORGE_BUDGET="0")["summary"]
+        self.assertEqual(len(self.calls()), n + 1, "the core read only: no other CLI process starts")
+        self.assertEqual((s["pipeline"], s["deployment"], s["unread"]),
+                         (good["pipeline"], good["deployment"], ["pipeline", "deployment"]))
+        # A cut environment list (the budget ran out while listing) can't say either.
+        self.tmp.cleanup(); self.setUp()
+        self.routes(self.summary_routes())
+        s = self.run_forge("summary", *P, 600, 0, HERDR_FORGE_BUDGET="0")["summary"]
+        self.assertEqual((s["pipeline"], s["deployment"], s["unread"]), (None, None, ["pipeline", "deployment"]))
+        self.assertEqual(len(self.calls()), 1)
+
     # -- request-state, pipeline-status: fresh, uncached reads --
 
     def test_request_state_reads_one_request_fresh_every_time(self):

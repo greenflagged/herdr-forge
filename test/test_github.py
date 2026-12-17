@@ -581,6 +581,50 @@ class GitHub(unittest.TestCase):
 
     # -- CI --
 
+    # -- summary --
+
+    def summary_routes(self, runs=None, deploys=None, issues=7):
+        now = time.time() * 1000
+        if runs is None:
+            runs = [run(301, event="pull_request", pull_requests=[{"number": 4}]), run(300, name="Deploy")]
+        if deploys is None:
+            deploys = [{"commitOid": "f1", "ref": {"name": "main"}, "latestStatus": {"state": "FAILURE", "createdAt": iso(now)}},
+                       {"commitOid": "d9", "ref": None, "latestStatus": {"state": "SUCCESS", "createdAt": iso(now - 60000)}}]
+        return [[r"defaultBranchRef", repo(defaultBranchRef={"name": "main"}, issues={"totalCount": issues},
+                                           pullRequests={"totalCount": 2})],
+                [r"actions/runs\?branch=main&per_page=10$", {"out": {"workflow_runs": runs}}],
+                *PROD_ONLY,
+                [r"deployments\(environments:\[\$e\].*-f e=production -F k=10", repo(deployments={"nodes": deploys})]]
+
+    def test_summary_counts_issues_without_pull_requests_in_one_run(self):
+        now = time.time() * 1000
+        self.routes(self.summary_routes())
+        out = self.run_forge("summary", *P, 600, 0)
+        self.assertIsNone(out["error"])
+        s = out["summary"]
+        self.assertEqual((s["default_branch"], s["issues"], s["requests"], s["unread"]),
+                         ("main", {"open": 7}, {"open": 2, "capped": False}, []))
+        self.assertEqual((s["pipeline"]["id"], s["pipeline"]["name"], s["pipeline"]["source"]), (300, "Deploy", "push"),
+                         "a pull request's run on the branch is skipped")
+        self.assertEqual(s["deployment"], {"environment": "production", "sha": "d9", "ref": None,
+                                           "at_ms": int((now - 60000) // 1000 * 1000),
+                                           "url": f"{URL}/deployments/activity_log?environments_filter=production"})
+        self.assertFalse(any("statuses" in c for c in self.calls()), "no per-deployment status calls")
+        self.assertEqual(len(self.calls()), 5, "core, runs, two for the environment list, the deployment")
+
+    def test_summary_says_it_cant_tell_from_a_full_page_with_no_answer(self):
+        full = [run(400 + i, event="pull_request") for i in range(10)]
+        failed = [{"commitOid": f"f{i}", "ref": None, "latestStatus": {"state": "FAILURE", "createdAt": iso(NOW)}}
+                  for i in range(10)]
+        self.routes(self.summary_routes(runs=full, deploys=failed))
+        s = self.run_forge("summary", *P, 600, 0)["summary"]
+        self.assertEqual((s["pipeline"], s["deployment"], s["unread"]), (None, None, ["pipeline", "deployment"]))
+        # A short page with nothing: none.
+        self.tmp.cleanup(); self.setUp()
+        self.routes(self.summary_routes(runs=full[:3], deploys=failed[:3]))
+        s = self.run_forge("summary", *P, 600, 0)["summary"]
+        self.assertEqual((s["pipeline"], s["deployment"], s["unread"]), (None, None, []))
+
     def test_workflow_runs_and_jobs(self):
         self.routes([[r"actions/runs\?per_page=20", {"out": {"workflow_runs": [
             run(201, status="in_progress", conclusion=None, event="pull_request", pull_requests=[{"number": 12}]),
