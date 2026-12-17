@@ -142,7 +142,7 @@ const out = await this.forge(["pipelines", provider, host, repo, maxAge, force ?
 | `deployed P <sha> <text>` | `{ok}`: records that the deploy check said this merge commit is live. Final: `merged` returns it as `deployed` from then on, and the panel stops checking. Kept 90 days |
 | `deployments P <maxAge> <force> [environment]` | `Deployments` (below): whether the project deploys, and which merges in the cached `merged` answer a successful deployment includes. **Read `merged` first**: this never fetches it. `environment`: forge.json's `requests.deploy.environment`; empty picks the production-like one. Internal: Workstream reads it today |
 | `pipelines P <maxAge> <force>` | `{pipelines: [Pipeline], at, error}` |
-| `summary P <maxAge> <force>` | `{summary: Summary \| null, at, error}`: a short status for one project, for a dashboard that shows one row per project. It holds the default branch, the open issue and request counts, the branch's last pipeline and the last deployment (`Summary`, below). A run with nothing cached makes four forge calls on GitLab and five on GitHub (more when a long environment list is paged); while the hourly environment list is cached, three. Counts come from the forge's own totals: no issue list is read or synced. `summary` is null until one fetch succeeds. Internal: read by dashboards outside this repo |
+| `summary P <maxAge> <force>` | `{summary: Summary \| null, at, error}`: a short status for one project, for a dashboard that shows one row per project. It holds the default branch, the open issue and request counts, the branch's last pipeline and the last deployment (`Summary`, below). With nothing cached, a run usually makes four forge calls on GitLab and five on GitHub: the core, the pipeline, the environment list (one call on GitLab, two on GitHub) and the deployment. The environment list can take more. On GitLab, a list of 100 or more environments takes up to six calls (name lookups, then pages 2 and 3), so a run takes up to nine. On GitHub, when neither listing call names a production, prod or live environment, each of those names is looked up with up to two calls, so the list takes up to eight calls and a run up to eleven; a repository with no production-like environment takes ten on every such run. While the hourly environment list is cached, a run makes three calls, or two when the list picks no environment. A forced run whose cached list picks no environment lists it again, so it costs as much as a run with nothing cached: up to ten calls on GitHub and up to eight on GitLab. Retries after a forge error are not counted. Counts come from the forge's own totals: no issue list is read or synced. `summary` is null until one fetch succeeds. Internal: read by dashboards outside this repo |
 | `jobs P <pipelineId> <maxAge> <force>` | `{jobs: [Job], at, error}` |
 | `request-state P <iid>` | `{iid, state}`: one request's state, read fresh (one forge call, never cached; no maxAge). GitLab: `opened`, `closed`, `locked` or `merged`. Unlike `requests` and `merged`, it sees a request closed without merging. Answers `{error}` instead when the read fails (below) |
 | `pipeline-status P <pipelineId>` | `{id, status}`: one pipeline's status, read fresh like `request-state`. The status is one of the `Pipeline.status` words. Unlike `pipelines`, it reaches any pipeline, not only the 20 newest. Answers `{error}` instead when the read fails |
@@ -351,9 +351,9 @@ Summary    {default_branch, issues: {open}, requests: {open, capped}, pipeline: 
            issues as the logged-in account sees them, pull requests not counted. requests.open:
            open requests; capped: the count stopped at a page limit (always false today: both
            forges count exactly). On GitLab a project with issues or merge requests turned off
-           counts 0 for that feature. The branch and both counts come from one read (the core).
-           When it fails, the whole fetch fails, and the last good summary comes back beside
-           `error`.
+           counts 0 for that feature. The branch and both counts come from one read, called the
+           core. When the core fails, the whole fetch fails, and the last good summary comes
+           back beside `error`.
            pipeline: the newest pipeline on default_branch that isn't a request's (GitHub: one
            workflow run, `name` says which). deployment: the newest successful deployment to the
            environment `deployments` picks with no name; sha, ref and at_ms as in
@@ -361,13 +361,18 @@ Summary    {default_branch, issues: {open}, requests: {open, capped}, pipeline: 
            unread: the optional parts this fetch did not refresh. A part lands here when its read
            failed, when the time budget ran out before the read started (no read is started past
            it), or when the environment list can't say (no list, or one cut short with nothing
-           production-like in it). why: for each part in `unread`, the reason in words: the
-           read's error, "time budget", or what was wrong with the environment list. A part
-           named in `unread` keeps the last summary's value. A pipeline is kept only while
-           default_branch is unchanged. So a part in `unread` is null when it was never read,
-           when the last read found none, or when the default branch changed. A part not in
-           `unread` is null only when a complete read found none. Each part carries its own
-           time (updated_ms, at_ms); `at` is the time of the fetch itself.
+           production-like in it).
+           why: for each part in `unread`, the reason in words: the read's error, "time budget",
+           or what was wrong with the environment list.
+           A part in `unread` keeps the last summary's value, except that a pipeline is kept only
+           while default_branch is unchanged. So such a part is null when it was never read, when
+           the last read found none, or when the default branch changed.
+           A part not in `unread` is null only when a complete read found none.
+           Each part carries its own time (updated_ms, at_ms); `at` is the time of the fetch itself.
+           Untrusted text: the pipeline's and the deployment's `ref` and `url`, the environment
+           name and each `why` come from the forge (`why` can hold forge or CLI error text) and
+           can be shaped by anyone who can push, name an environment or deploy. Render them as
+           text only, and link a `url` only when it is http or https.
 Pipeline   {id, iid, ref, sha, status, source, updated_ms, url, name?} ref: "main" or "!811";
            source: "request" (an MR/PR pipeline), else the forge's word (push, schedule, web...);
            name: the workflow's name (GitHub only)
