@@ -142,7 +142,7 @@ const out = await this.forge(["pipelines", provider, host, repo, maxAge, force ?
 | `deployed P <sha> <text>` | `{ok}`: records that the deploy check said this merge commit is live. Final: `merged` returns it as `deployed` from then on, and the panel stops checking. Kept 90 days |
 | `deployments P <maxAge> <force> [environment]` | `Deployments` (below): whether the project deploys, and which merges in the cached `merged` answer a successful deployment includes. **Read `merged` first**: this never fetches it. `environment`: forge.json's `requests.deploy.environment`; empty picks the production-like one. Internal: Workstream reads it today |
 | `pipelines P <maxAge> <force>` | `{pipelines: [Pipeline], at, error}` |
-| `summary P <maxAge> <force>` | `{summary: Summary \| null, at, error}`: one project's row for a dashboard that shows one row per project, in one run of about three forge calls: the default branch, the open issue and request counts, the branch's last pipeline and the last deployment (`Summary`, below). Counts come from the forge's own totals: no issue list is read or synced. `summary` is null until one fetch succeeds. Internal: read by dashboards outside this repo |
+| `summary P <maxAge> <force>` | `{summary: Summary \| null, at, error}`: a short status for one project, for a dashboard that shows one row per project. It holds the default branch, the open issue and request counts, the branch's last pipeline and the last deployment (`Summary`, below). A run with nothing cached makes four forge calls on GitLab and five on GitHub (more when a long environment list is paged); while the hourly environment list is cached, three. Counts come from the forge's own totals: no issue list is read or synced. `summary` is null until one fetch succeeds. Internal: read by dashboards outside this repo |
 | `jobs P <pipelineId> <maxAge> <force>` | `{jobs: [Job], at, error}` |
 | `request-state P <iid>` | `{iid, state}`: one request's state, read fresh (one forge call, never cached; no maxAge). GitLab: `opened`, `closed`, `locked` or `merged`. Unlike `requests` and `merged`, it sees a request closed without merging. Answers `{error}` instead when the read fails (below) |
 | `pipeline-status P <pipelineId>` | `{id, status}`: one pipeline's status, read fresh like `request-state`. The status is one of the `Pipeline.status` words. Unlike `pipelines`, it reaches any pipeline, not only the 20 newest. Answers `{error}` instead when the read fails |
@@ -345,22 +345,29 @@ Deployments {environment, named, deploys, url, latest: {sha, ref, at_ms} | null,
            environment that isn't on the pages read, is missed (the named one is then read
            under the name as given, with url null)
 Summary    {default_branch, issues: {open}, requests: {open, capped}, pipeline: Pipeline | null,
-            deployment: {environment, sha, ref, at_ms, url} | null, unread: ["pipeline" | "deployment"]}
+            deployment: {environment, sha, ref, at_ms, url} | null, unread: ["pipeline" | "deployment"],
+            why: {"pipeline"?: text, "deployment"?: text}}
            default_branch: the forge's own; null for an empty repository. issues.open: open
            issues as the logged-in account sees them, pull requests not counted. requests.open:
            open requests; capped: the count stopped at a page limit (always false today: both
-           forges count exactly). The branch and both counts are one read: when it fails, the
-           fetch fails and the last good summary comes back beside `error`.
+           forges count exactly). On GitLab a project with issues or merge requests turned off
+           counts 0 for that feature. The branch and both counts come from one read (the core).
+           When it fails, the whole fetch fails, and the last good summary comes back beside
+           `error`.
            pipeline: the newest pipeline on default_branch that isn't a request's (GitHub: one
            workflow run, `name` says which). deployment: the newest successful deployment to the
            environment `deployments` picks with no name; sha, ref and at_ms as in
            `Deployments.latest`, url the environment's page.
-           unread: the optional parts this fetch didn't refresh: the read failed, the time budget
-           ran out before it (no read is started past it), or the environment list can't say (no
-           list, or one cut short with nothing production-like in it). A part named there keeps
-           the last summary's value (a pipeline only while default_branch is unchanged), so it
-           is null only when it was never read. null without `unread`: there is none. Each
-           part carries its own time (updated_ms, at_ms); `at` is the fetch's
+           unread: the optional parts this fetch did not refresh. A part lands here when its read
+           failed, when the time budget ran out before the read started (no read is started past
+           it), or when the environment list can't say (no list, or one cut short with nothing
+           production-like in it). why: for each part in `unread`, the reason in words: the
+           read's error, "time budget", or what was wrong with the environment list. A part
+           named in `unread` keeps the last summary's value. A pipeline is kept only while
+           default_branch is unchanged. So a part in `unread` is null when it was never read,
+           when the last read found none, or when the default branch changed. A part not in
+           `unread` is null only when a complete read found none. Each part carries its own
+           time (updated_ms, at_ms); `at` is the time of the fetch itself.
 Pipeline   {id, iid, ref, sha, status, source, updated_ms, url, name?} ref: "main" or "!811";
            source: "request" (an MR/PR pipeline), else the forge's word (push, schedule, web...);
            name: the workflow's name (GitHub only)

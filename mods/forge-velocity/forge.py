@@ -17,7 +17,7 @@
 # agents may rely on. Every mod folder carries a copy of this file stamped with its
 # version; edit shared/forge.py and run `npm run sync`.
 
-VERSION = "0.1.9+240c257eb92e"
+VERSION = "0.1.9+bd846d84f565"
 
 import bisect, json, os, random, re, sqlite3, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -891,18 +891,25 @@ class GitLab(Cli):
 
     # -- summary --
 
-    SUMMARY_Q = """query($p:ID!){project(fullPath:$p){repository{rootRef}
+    SUMMARY_Q = """query($p:ID!){project(fullPath:$p){repository{rootRef} issuesEnabled mergeRequestsEnabled
       issueStatusCounts{opened} mergeRequests(state:opened){count}}}"""
 
     def summary_core(self):
         """{default_branch, issues: {open}, requests: {open, capped}}: one GraphQL call, the
-        forge's own counts (no issue list read)."""
+        forge's own counts (no issue list read). A project with issues turned off answers
+        issueStatusCounts null (seen live), so a feature that is off counts 0; a null count for
+        a feature that is on still fails the fetch."""
         project = self.gql(self.SUMMARY_Q, {"p": self.p.repo}, strict=True).get("project")
         if not project:
             raise RuntimeError("project not found")
+
+        def count(field, key, enabled):
+            got = (project.get(field) or {}).get(key)
+            return 0 if got is None and project.get(enabled) is False else got
+
         return summary_core((project.get("repository") or {}).get("rootRef"),
-                            (project.get("issueStatusCounts") or {}).get("opened"),
-                            (project.get("mergeRequests") or {}).get("count"))
+                            count("issueStatusCounts", "opened", "issuesEnabled"),
+                            count("mergeRequests", "count", "mergeRequestsEnabled"))
 
     def request_state(self, iid):
         """opened, closed, locked or merged."""
@@ -2460,19 +2467,21 @@ class Project:
         the open issue and request counts (the core: one call; failing it fails the fetch), then
         the branch's last pipeline and the last successful deployment (optional parts). An
         optional part not refreshed (its read failed, the time budget ran out first, or the
-        environment list can't say) is named in `unread` and keeps the previous answer's value."""
+        environment list can't say) is named in `unread`, says why in `why`, and keeps the
+        previous answer's value."""
         def fetch():
             prev = self.peek("summary")
             prev = prev[0] if prev and isinstance(prev[0], dict) else {}
-            out = {**self.forge.summary_core(), "pipeline": None, "deployment": None, "unread": []}
+            out = {**self.forge.summary_core(), "pipeline": None, "deployment": None, "unread": [], "why": {}}
             branch = out["default_branch"]
-            pipeline = self._summary_part(lambda: self.forge.last_pipeline(branch)) if branch else (None, True)
+            pipeline = self._summary_part(lambda: self.forge.last_pipeline(branch)) if branch else (None, None)
             deployment = self._summary_deployment(max_age, force)
-            for name, (value, read) in (("pipeline", pipeline), ("deployment", deployment)):
-                if read:
+            for name, (value, why) in (("pipeline", pipeline), ("deployment", deployment)):
+                if why is None:
                     out[name] = value
                     continue
                 out["unread"].append(name)
+                out["why"][name] = why
                 # The last good part stays; a pipeline only while the branch is the same one.
                 if name != "pipeline" or prev.get("default_branch") == branch:
                     out[name] = prev.get(name)
@@ -2483,17 +2492,18 @@ class Project:
 
     @staticmethod
     def _summary_part(read):
-        """(value, True), or (None, False) when the read wasn't made (over the time budget, so no
-        CLI process starts that could reach Herdr's kill) or failed."""
+        """(value, None), or (None, why) when the read wasn't made (over the time budget, so no
+        CLI process starts that could reach Herdr's kill) or failed. `why` keeps the error's
+        text, so a failure that lasts (a 403 where CI is off) reads differently from a skip."""
         if over_budget():
-            return None, False
+            return None, "time budget"
         try:
-            return read(), True
-        except FETCH_ERRORS:
-            return None, False
+            return read(), None
+        except FETCH_ERRORS as e:
+            return None, str(e) or type(e).__name__
 
     def _summary_deployment(self, max_age, force):
-        """(deployment | None, read): the production-like environment's newest successful
+        """(deployment | None, why | None): the production-like environment's newest successful
         deployment, picked as `deployments` picks with no name, from the same cached list."""
         old = self.peek("environments")
         listed = old[0] if old and isinstance(old[0], dict) else None
@@ -2501,16 +2511,18 @@ class Project:
         relist = force and (listed is None or pick_environment(listed.get("envs"), "") is None)
         due = relist or old is None or (age >= 0 and time.time() - old[1] >= age)
         if due and over_budget():
-            return None, False
-        envs, _, _ = self.cached("environments", age, self.forge.environments, None, relist)
+            return None, "time budget"
+        envs, _, env_err = self.cached("environments", age, self.forge.environments, None, relist)
         if not isinstance(envs, dict):
-            return None, False  # no list: no telling whether a production environment exists
+            # No list: no telling whether a production environment exists.
+            return None, f"environment list: {env_err}" if env_err else "no environment list"
         pick = pick_environment(envs.get("envs"), "")
         if pick is None:
             # A complete list with nothing production-like: none. A list cut short: can't tell.
-            return None, envs.get("stopped") is None
-        got, read = self._summary_part(lambda: self.forge.last_deployment(pick["name"]))
-        return ({"environment": pick["name"], **got, "url": pick.get("url")} if got else None), read
+            stopped = envs.get("stopped")
+            return None, f"environment list cut short ({stopped}), nothing production-like on it" if stopped else None
+        got, why = self._summary_part(lambda: self.forge.last_deployment(pick["name"]))
+        return ({"environment": pick["name"], **got, "url": pick.get("url")} if got else None), why
 
     def merge(self, iid, sha):
         text = self.forge.merge(iid, sha)

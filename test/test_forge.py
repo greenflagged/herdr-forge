@@ -1282,6 +1282,27 @@ class Forge(unittest.TestCase):
             self.assertIn("open counts", out["error"])
             self.assertEqual(len(self.calls()), 1, "nothing read past a bad core")
 
+    def test_summary_counts_a_feature_turned_off_as_zero(self):
+        # Seen live: a project with issues off answers issueStatusCounts null.
+        routes = self.summary_routes()
+        routes[0] = [r"graphql .*issueStatusCounts", {"out": {"data": {"project": {
+            "repository": {"rootRef": "main"}, "issuesEnabled": False, "mergeRequestsEnabled": False,
+            "issueStatusCounts": None, "mergeRequests": {"count": None}}}}}]
+        self.routes(routes)
+        out = self.run_forge("summary", *P, 600, 0)
+        self.assertIsNone(out["error"])
+        self.assertEqual((out["summary"]["issues"], out["summary"]["requests"]), ({"open": 0}, {"open": 0, "capped": False}))
+        self.assertIn("issuesEnabled", self.calls()[0])
+        # A null count for a feature that is on still fails the fetch.
+        self.tmp.cleanup(); self.setUp()
+        routes[0] = [r"graphql .*issueStatusCounts", {"out": {"data": {"project": {
+            "repository": {"rootRef": "main"}, "issuesEnabled": True, "mergeRequestsEnabled": True,
+            "issueStatusCounts": None, "mergeRequests": {"count": 1}}}}}]
+        self.routes(routes)
+        out = self.run_forge("summary", *P, 600, 0)
+        self.assertIsNone(out["summary"])
+        self.assertIn("open counts", out["error"])
+
     def test_summary_parts_not_refreshed_keep_their_last_value_and_say_so(self):
         # Never read: null and unread, which is "can't tell", not "none".
         self.routes(self.summary_routes(pipelines={"err": "glab: 403 Forbidden (HTTP 403)"},
@@ -1291,10 +1312,12 @@ class Forge(unittest.TestCase):
         self.assertIsNone(out["error"], "an optional part fails soft")
         self.assertEqual((s["pipeline"], s["deployment"], s["unread"]), (None, None, ["pipeline", "deployment"]))
         self.assertEqual(s["issues"]["open"], 12)
+        self.assertIn("HTTP 403", s["why"]["pipeline"], "a lasting failure says so, unlike a skip")
+        self.assertIn("HTTP 502", s["why"]["deployment"])
         # Read once, then failing: the last good one stays, still named in unread.
         self.routes(self.summary_routes())
         good = self.run_forge("summary", *P, 0, 0)["summary"]
-        self.assertEqual(good["unread"], [])
+        self.assertEqual((good["unread"], good["why"]), ([], {}))
         self.routes(self.summary_routes(issues=13, pipelines={"err": "glab: timeout"}, deps={"err": "glab: timeout"}))
         s = self.run_forge("summary", *P, 0, 0)["summary"]
         self.assertEqual((s["issues"]["open"], s["pipeline"], s["deployment"], s["unread"]),
@@ -1328,6 +1351,34 @@ class Forge(unittest.TestCase):
         self.assertEqual((s["default_branch"], s["pipeline"], s["unread"]), (None, None, []))
         self.assertFalse(any("pipelines" in c for c in self.calls()))
 
+    def test_summary_cannot_say_none_from_a_cut_environment_list(self):
+        page = lambda p: [env(p * 1000 + i, f"review/{p}-{i}") for i in range(100)]
+        routes = self.summary_routes(envs={"out": page(1)})
+        routes += [[r"environments\?states=available&per_page=100&page=2$", {"out": page(2)}],
+                   [r"environments\?states=available&per_page=100&page=3$", {"out": page(3)}],
+                   [r"environments\?states=available&name=", {"out": []}]]
+        self.routes(routes)
+        s = self.run_forge("summary", *P, 600, 0)["summary"]
+        self.assertEqual((s["deployment"], s["unread"]), (None, ["deployment"]), "cut at the page cap: can't tell")
+        self.assertIn("cut short (cap)", s["why"]["deployment"])
+        self.assertFalse(any("deployments?" in c for c in self.calls()))
+
+    def test_a_forced_summary_lists_environments_again_only_when_none_is_picked(self):
+        self.routes(self.summary_routes(envs={"out": [env(4, "staging", "staging")]}))
+        s = self.run_forge("summary", *P, 600, 0)["summary"]
+        self.assertEqual((s["deployment"], s["unread"]), (None, []))
+        listed = lambda: sum(bool(re.search(ENVS, c)) for c in self.calls())
+        # production added since: unforced, the list keeps its hourly floor and still says none.
+        self.routes(self.summary_routes())
+        s = self.run_forge("summary", *P, 0, 0)["summary"]
+        self.assertEqual((listed(), s["deployment"]), (1, None))
+        # Forced, a list that picks nothing is read again, and the deployment found.
+        s = self.run_forge("summary", *P, 0, 1)["summary"]
+        self.assertEqual((listed(), s["deployment"]["environment"], s["unread"]), (2, "production", []))
+        # A list that picks one is not read again, even forced.
+        self.run_forge("summary", *P, 0, 1)
+        self.assertEqual(listed(), 2)
+
     def test_summary_skips_optional_reads_past_the_time_budget(self):
         self.routes(self.summary_routes())
         good = self.run_forge("summary", *P, 600, 0)["summary"]
@@ -1336,6 +1387,7 @@ class Forge(unittest.TestCase):
         self.assertEqual(len(self.calls()), n + 1, "the core read only: no other CLI process starts")
         self.assertEqual((s["pipeline"], s["deployment"], s["unread"]),
                          (good["pipeline"], good["deployment"], ["pipeline", "deployment"]))
+        self.assertEqual(s["why"], {"pipeline": "time budget", "deployment": "time budget"})
         # A cut environment list (the budget ran out while listing) can't say either.
         self.tmp.cleanup(); self.setUp()
         self.routes(self.summary_routes())
